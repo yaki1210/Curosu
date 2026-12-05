@@ -20,10 +20,13 @@ use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
 fn main() {
-    // 安装 panic hook：把 panic 信息写入日志，便于排查崩溃
+    // 安装 panic hook：先恢复系统光标，再把 panic 信息写入日志。
+    // wnd_proc 等 FFI 回调里的 panic 会 abort，不会跑到 Drop。
     std::panic::set_hook(Box::new(|info| {
+        crate::system_cursor::restore_force();
         crate::log::log(&format!("PANIC: {info}"));
     }));
+    crate::system_cursor::install_process_exit_handlers();
 
     // 单实例互斥体
     unsafe {

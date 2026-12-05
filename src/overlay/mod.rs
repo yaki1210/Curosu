@@ -37,8 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CURSORINFO, GA_ROOT,
     GWL_STYLE, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_APP, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_APP, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -141,6 +142,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 return 0;
             }
             MSG_EXIT => {
+                system_cursor::restore_force();
                 PostQuitMessage(0);
                 return 0;
             }
@@ -151,7 +153,36 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 return 0;
             }
             WM_DESTROY => {
+                system_cursor::restore_force();
                 PostQuitMessage(0);
+                return 0;
+            }
+            WM_QUERYENDSESSION => {
+                // 关机/注销确认框可能在本进程仍存活时出现；必须立刻还原系统光标。
+                system_cursor::restore_force();
+                if let Some(o) = overlay_ptr() {
+                    ShowWindow((*o).hwnd, SW_HIDE);
+                }
+                return 1;
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    system_cursor::restore_force();
+                    PostQuitMessage(0);
+                } else if let Some(o) = overlay_ptr() {
+                    // 用户取消了关机/注销：若覆盖层本应继续工作，重新隐藏系统光标。
+                    if (*o).cursor_enabled
+                        && !(*o).suspended_for_secure_desktop
+                        && !(*o).suspended_for_fullscreen
+                        && !(*o).suspended_for_taskbar_preview
+                    {
+                        if system_cursor::install() {
+                            (*o).force_topmost = true;
+                            (*o).frame_ready = false;
+                            ShowWindow((*o).hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                }
                 return 0;
             }
             _ => {}
@@ -168,6 +199,9 @@ fn overlay_ptr() -> Option<*mut Overlay> {
 /// 主入口：创建覆盖层并运行消息循环，直到收到退出。
 pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
     unsafe {
+        // 消息循环结束、panic unwind 或提前 return 时都会还原系统光标。
+        let _cursor_restore_guard = system_cursor::RestoreGuard;
+
         // 显式把本线程设为 Per-Monitor-V2：无论 manifest/兼容性覆盖如何，
         // 本线程所有坐标（GetCursorPos/SetWindowPos/钩子 pt）与 DPI 均按
         // 物理像素处理，避免定位与渲染比例不一致导致的右下偏移。
@@ -300,7 +334,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         timeEndPeriod(1);
         crate::settings_ui::quit(); // 通知设置线程退出
         hook::uninstall();
-        system_cursor::restore();
+        system_cursor::restore_force();
         crate::tray::remove(hwnd);
         *OVERLAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
         drop(overlay);
