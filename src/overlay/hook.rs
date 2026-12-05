@@ -1,4 +1,4 @@
-//! 低层鼠标钩子（WH_MOUSE_LL）：更新光标位置与按下/抬起边沿。
+//! 低层鼠标钩子（WH_MOUSE_LL）：更新光标位置与按下边沿（释放由逐帧真实状态校正）。
 //! 移植自 C# NativeMethods + MainWindow 的钩子处理。
 //! 钩子必须安装在带消息循环的线程上。
 
@@ -10,16 +10,13 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, UnhookWindowsHookEx, CallNextHookEx, MSLLHOOKSTRUCT, WH_MOUSE_LL,
     GetCursorPos,
-    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_MBUTTONUP, WM_XBUTTONUP,
+    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN,
 };
 
 pub static CURSOR_X: AtomicI32 = AtomicI32::new(0);
 pub static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
 /// 按下边沿（消费一次）
 pub static PRESS_PENDING: AtomicBool = AtomicBool::new(false);
-/// 抬起边沿（消费一次）
-pub static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 /// 按下事件时的精确光标位置（在回调中同步记录，与 C# 一致）
 pub static PRESS_X: AtomicI32 = AtomicI32::new(0);
 pub static PRESS_Y: AtomicI32 = AtomicI32::new(0);
@@ -40,9 +37,6 @@ unsafe extern "system" fn low_level_mouse_proc(_ncode: i32, wparam: usize, lpara
                 PRESS_X.store(pt.x, Ordering::Relaxed);
                 PRESS_Y.store(pt.y, Ordering::Relaxed);
                 PRESS_PENDING.store(true, Ordering::Relaxed);
-            }
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
-                RELEASE_PENDING.store(true, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -71,6 +65,7 @@ pub fn install() -> bool {
 }
 
 pub fn uninstall() {
+    PRESS_PENDING.store(false, Ordering::Relaxed);
     unsafe {
         if !HOOK.is_null() {
             UnhookWindowsHookEx(HOOK);
@@ -93,11 +88,6 @@ pub fn init_position() {
 /// 读取并消费一次按下边沿。
 pub fn take_press() -> bool {
     PRESS_PENDING.swap(false, Ordering::Relaxed)
-}
-
-/// 读取并消费一次抬起边沿。
-pub fn take_release() -> bool {
-    RELEASE_PENDING.swap(false, Ordering::Relaxed)
 }
 
 pub fn cursor_pos() -> (i32, i32) {
