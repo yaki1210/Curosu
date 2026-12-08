@@ -13,12 +13,22 @@ const fn default_cursor_opacity() -> f64 {
     1.0
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationStyle {
+    #[default]
+    Lazer,
+    Classic,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub cursor_width: f64,
     /// 动画覆盖层的全局不透明度；不影响安全桌面或原生系统鼠标。
     #[serde(default = "default_cursor_opacity")]
     pub cursor_opacity: f64,
+    #[serde(default)]
+    pub animation_style: AnimationStyle,
     pub auto_start: bool,
     pub tap_sound_enabled: bool,
     pub tap_sound_volume: f64,
@@ -38,6 +48,7 @@ impl Default for Settings {
         Self {
             cursor_width: 30.0,
             cursor_opacity: default_cursor_opacity(),
+            animation_style: AnimationStyle::default(),
             auto_start: false,
             tap_sound_enabled: true,
             tap_sound_volume: 1.0,
@@ -102,7 +113,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{AnimationStyle, Settings};
 
     #[test]
     fn legacy_settings_default_the_fullscreen_exclusions() {
@@ -122,5 +133,19 @@ mod tests {
         assert!(settings.fullscreen_overlay_exclusions.is_empty());
         assert!(settings.fullscreen_overlay_exclusion_executables.is_empty());
         assert_eq!(settings.cursor_opacity, 1.0);
+        assert_eq!(settings.animation_style, AnimationStyle::Lazer);
+    }
+
+    #[test]
+    fn animation_style_round_trips() {
+        for style in [AnimationStyle::Classic, AnimationStyle::Lazer] {
+            let settings = Settings {
+                animation_style: style,
+                ..Settings::default()
+            };
+            let saved = serde_json::to_string(&settings).unwrap();
+            let loaded: Settings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded, settings);
+        }
     }
 }

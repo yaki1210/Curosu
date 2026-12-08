@@ -16,7 +16,8 @@ Curosu 基于 [OsuCursirWin](https://github.com/xyc-233/OsuCursirWin)，使用 R
 
 - 自绘 osu! 风格光标覆盖层，隐藏 Windows 系统光标
 - 按下时缩放并发光，拖动时跟随鼠标旋转
-- 释放时先快速旋转 3 圈，再以弹性动画回正
+- 设置中可切换松手动画：osu!lazer 模式直接弹性回正，经典模式在拖动松手后先转 3 圈再回正
+- 在 osu!lazer 模式下一次按住并绕按下点转满 100 圈，等松手回弹结束后解锁「Hamster Wheel」
 - 支持敲击音效、悬停音效、音量调节和窗口拉伸提示
 - 设置窗口支持调整光标大小与开机自启
 - 托盘图标、点击穿透、置顶和多显示器 DPI 自适应
@@ -60,6 +61,7 @@ GitHub Actions 会在推送到 `main` 时构建 artifact，并在推送 `v*` tag
 | 字段 | 含义 | 默认值 |
 | --- | --- | --- |
 | `cursor_width` | 光标宽度（16–64 px） | `30` |
+| `animation_style` | 动画风格（`"lazer"` 或 `"classic"`） | `"lazer"` |
 | `tap_sound_enabled` | 敲击音效 | `true` |
 | `tap_sound_volume` | 敲击音量（0–1） | `1.0` |
 | `hover_sound_enabled` | 悬停音效 | `true` |

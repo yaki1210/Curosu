@@ -21,7 +21,7 @@ pub struct Texture {
 impl Texture {
     /// 采样（双线性）。返回直线（非预乘）RGBA，范围 [0,1]。
     /// 使用 f32 足够覆盖 8-bit 纹理，同时明显降低软件合成的浮点开销。
-    fn sample(&self, px: f32, py: f32) -> (f32, f32, f32, f32) {
+    pub(super) fn sample(&self, px: f32, py: f32) -> (f32, f32, f32, f32) {
         let w = self.w as f32;
         let h = self.h as f32;
         if px < 0.0 || px >= w || py < 0.0 || py >= h {

@@ -1,7 +1,7 @@
-//! 光标动画状态机：拖动旋转与回正移植自 osu!lazer MenuCursorContainer。
-//! 桌面悬停、缩放和发光仍使用本地弹簧；旋转使用 lazer 的定时缓动。
+//! 光标动画状态机。经典动画与 osu!lazer 动画共用悬停、缩放和发光逻辑。
 
 use crate::log::log;
+use crate::settings::AnimationStyle;
 
 /// 基础尺寸常量（与 C# 一致）。
 pub const BASE_CURSOR_WIDTH: f64 = 30.0;
@@ -16,6 +16,9 @@ const SETTLE_VELOCITY_EPSILON: f64 = 0.01;
 // Rotation behaviour adapted from ppy/osu and ppy/osu-framework (MIT).
 // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. See THIRD_PARTY_NOTICES.md.
 const DRAG_DURATION: f64 = 0.120;
+const CLASSIC_DRAG_FOLLOW_RATE: f64 = 16.0;
+const CLASSIC_SPIN_DURATION: f64 = 0.5;
+const CLASSIC_SPIN_ANGLE: f64 = 3.0 * 360.0;
 
 /// 由光标宽度推导的几何尺寸。
 #[derive(Debug, Clone, Copy)]
@@ -37,10 +40,15 @@ pub fn geometry_for_width(width: f64) -> CursorGeometry {
 }
 
 /// osu-framework DefaultEasingFunction.OutElasticQuarter。
-pub fn elastic_out(t: f64) -> f64 {
+fn elastic_out(t: f64) -> f64 {
     let c = 2.0 * std::f64::consts::PI / 0.3;
     let offset = 2.0f64.powf(-10.0) * ((0.25 - 0.075) * c).sin();
     2.0f64.powf(-10.0 * t) * ((0.25 * t - 0.075) * c).sin() + 1.0 - offset * t
+}
+
+fn classic_elastic_out(t: f64) -> f64 {
+    2.0f64.powf(-10.0 * t) * ((0.5 * t - 0.075) * 20.943951023931955).sin() + 1.0
+        - 0.0004882812499999998 * t
 }
 
 /// 将角度归一化到 [-180, 180]。
@@ -59,6 +67,12 @@ pub fn drag_angle(dx: f64, dy: f64) -> f64 {
     (-dx).atan2(dy).to_degrees() + POINTER_ANGLE
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ClassicSpin {
+    start_angle: f64,
+    elapsed: f64,
+}
+
 /// 光标动画状态。
 #[derive(Debug, Clone, Copy)]
 pub struct CursorAnim {
@@ -75,6 +89,8 @@ pub struct CursorAnim {
     /// 鼠标停在可调整大小的窗口边框时的静止朝向；按下后立即清空，
     /// 让现有拖动/回弹旋转逻辑接管。
     pub resize_angle: Option<f64>,
+    style: AnimationStyle,
+    classic_spin: Option<ClassicSpin>,
     pub elastic_returning: bool,
     elastic_start_angle: f64,
     elastic_duration: f64,
@@ -83,6 +99,7 @@ pub struct CursorAnim {
     drag_start_angle: f64,
     drag_elapsed: f64,
     last_drag_offset: Option<(f64, f64)>,
+    last_classic_drag_angle: Option<f64>,
 }
 
 impl Default for CursorAnim {
@@ -98,6 +115,8 @@ impl Default for CursorAnim {
             drag_active: false,
             pointer_hover: false,
             resize_angle: None,
+            style: AnimationStyle::default(),
+            classic_spin: None,
             elastic_returning: false,
             elastic_start_angle: 0.0,
             elastic_duration: 0.2,
@@ -106,6 +125,7 @@ impl Default for CursorAnim {
             drag_start_angle: 0.0,
             drag_elapsed: 0.0,
             last_drag_offset: None,
+            last_classic_drag_angle: None,
         }
     }
 }
@@ -120,7 +140,10 @@ impl CursorAnim {
     }
 
     /// 按下：开始缩放/发光，准备拖动。
-    pub fn begin_press(&mut self) {
+    pub fn begin_press(&mut self, style: AnimationStyle) {
+        // 锁定本次手势的模式，切换设置不会中断进行中的拖动或回弹。
+        self.style = style;
+        self.classic_spin = None;
         self.elastic_returning = false;
         // resize_angle 在按下期间保持（角度逻辑按下/未按下共用，仅叠粉与缩放）。
         self.mouse_down = true;
@@ -129,21 +152,44 @@ impl CursorAnim {
         self.drag_start_angle = self.angle;
         self.drag_elapsed = 0.0;
         self.last_drag_offset = None;
+        self.last_classic_drag_angle = None;
     }
 
-    /// 全部按钮抬起后，从累计角度直接弹回 0°。
+    pub fn style(&self) -> AnimationStyle {
+        self.style
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !self.mouse_down && self.classic_spin.is_none() && !self.elastic_returning
+            && self.scale_value == 1.0 && self.additive_opacity == 0.0
+    }
+
+    /// 全部按钮抬起后按本次手势的模式回正。
     pub fn end_press(&mut self) {
         if !self.mouse_down {
             return;
         }
-        self.start_elastic_return_from(self.angle);
+        match self.style {
+            AnimationStyle::Lazer => self.start_elastic_return_from(self.angle),
+            AnimationStyle::Classic if self.drag_active && self.angle.abs() >= 0.5 => {
+                self.classic_spin = Some(ClassicSpin {
+                    start_angle: self.angle,
+                    elapsed: 0.0,
+                });
+                self.angle_velocity = 0.0;
+            }
+            AnimationStyle::Classic => {}
+        }
         self.mouse_down = false;
         self.drag_active = false;
     }
 
     fn start_elastic_return_from(&mut self, start_angle: f64) {
         self.elastic_start_angle = start_angle;
-        self.elastic_duration = 0.4 * (0.5 + (start_angle / 960.0).abs());
+        self.elastic_duration = match self.style {
+            AnimationStyle::Lazer => 0.4 * (0.5 + (start_angle / 960.0).abs()),
+            AnimationStyle::Classic => 0.42 * (1.0 + (start_angle / 720.0).abs()),
+        };
         self.elastic_elapsed = 0.0;
         self.elastic_returning = true;
         self.angle_velocity = 0.0;
@@ -156,11 +202,30 @@ impl CursorAnim {
     fn update_elastic_return(&mut self, dt: f64) {
         self.elastic_elapsed += dt;
         let t = (self.elastic_elapsed / self.elastic_duration).min(1.0);
-        self.angle = self.elastic_start_angle * (1.0 - elastic_out(t));
+        let progress = match self.style {
+            AnimationStyle::Lazer => elastic_out(t),
+            AnimationStyle::Classic => classic_elastic_out(t),
+        };
+        self.angle = self.elastic_start_angle * (1.0 - progress);
         if t >= 1.0 {
             self.angle = 0.0;
             self.elastic_returning = false;
             self.angle_velocity = 0.0;
+        }
+    }
+
+    fn update_classic_spin(&mut self, mut spin: ClassicSpin, dt: f64) {
+        spin.elapsed += dt;
+        let t = (spin.elapsed / CLASSIC_SPIN_DURATION).min(1.0);
+        self.angle = spin.start_angle + CLASSIC_SPIN_ANGLE * (1.0 - (1.0 - t).powi(2));
+        if spin.elapsed < CLASSIC_SPIN_DURATION {
+            self.classic_spin = Some(spin);
+        } else {
+            self.classic_spin = None;
+            self.angle = normalize_angle(self.angle);
+            if self.angle.abs() >= 0.5 {
+                self.start_elastic_return_from(self.angle);
+            }
         }
     }
 
@@ -174,7 +239,7 @@ impl CursorAnim {
     }
 
     /// 对齐 lazer OnMouseMove：相对于当前显示角度选择最短路径，120ms OutQuint。
-    fn update_drag(&mut self, dt: f64, dx: f64, dy: f64) -> f64 {
+    fn update_lazer_drag(&mut self, dt: f64, dx: f64, dy: f64) -> f64 {
         // At the centre lazer skips a new rotation, but the previous transform continues.
         if (dx != 0.0 || dy != 0.0) && self.last_drag_offset != Some((dx, dy)) {
             self.drag_start_angle = self.angle;
@@ -188,11 +253,25 @@ impl CursorAnim {
             + (self.drag_target_angle - self.drag_start_angle) * (1.0 - (1.0 - t).powi(5))
     }
 
+    fn update_classic_drag(&mut self, dt: f64, dx: f64, dy: f64) -> f64 {
+        let raw_angle = drag_angle(dx, dy);
+        // 连续展开角度，跨过 ±180° 时保留绕圈累计量。
+        self.drag_target_angle = match self.last_classic_drag_angle.replace(raw_angle) {
+            Some(previous) => self.drag_target_angle + normalize_angle(raw_angle - previous),
+            None => self.angle + normalize_angle(raw_angle - self.angle),
+        };
+        let follow = (dt * CLASSIC_DRAG_FOLLOW_RATE).clamp(0.0, 1.0);
+        self.angle + (self.drag_target_angle - self.angle) * follow
+    }
+
     /// 更新一帧（dt 秒）。
     pub fn update(&mut self, dt: f64, drag_dx: f64, drag_dy: f64) {
         let (target_scale, target_additive, new_angle) = if self.mouse_down {
             if self.drag_active {
-                let a = self.update_drag(dt, drag_dx, drag_dy);
+                let a = match self.style {
+                    AnimationStyle::Lazer => self.update_lazer_drag(dt, drag_dx, drag_dy),
+                    AnimationStyle::Classic => self.update_classic_drag(dt, drag_dx, drag_dy),
+                };
                 (0.9, 1.0, a)
             } else {
                 // 按下未拖动：角度不因按下而改变——仍由独立逻辑
@@ -209,6 +288,9 @@ impl CursorAnim {
                 let a = self.angle + self.angle_velocity * dt;
                 (0.9, 1.0, a)
             }
+        } else if let Some(spin) = self.classic_spin {
+            self.update_classic_spin(spin, dt);
+            (1.0, 0.0, self.angle)
         } else if self.elastic_returning {
             self.update_elastic_return(dt);
             (1.0, 0.0, self.angle)
@@ -252,7 +334,7 @@ impl CursorAnim {
                     }
                 })
             }
-        } else if !self.elastic_returning {
+        } else if !self.elastic_returning && self.classic_spin.is_none() {
             self.resize_angle.unwrap_or_else(|| {
                 if self.pointer_hover {
                     POINTER_ANGLE
@@ -263,7 +345,7 @@ impl CursorAnim {
         } else {
             self.angle
         };
-        if !self.elastic_returning {
+        if !self.elastic_returning && self.classic_spin.is_none() {
             Self::settle(&mut self.angle, &mut self.angle_velocity, target_angle);
         }
         Self::settle(
@@ -281,7 +363,55 @@ impl CursorAnim {
 
 #[cfg(test)]
 mod tests {
-    use super::CursorAnim;
+    use super::{AnimationStyle, CursorAnim};
+
+    #[test]
+    fn classic_drag_accumulates_rotation_then_spins_three_turns() {
+        let mut anim = CursorAnim::default();
+        anim.begin_press(AnimationStyle::Classic);
+        anim.drag_active = true;
+        for (dx, dy) in [(0.0, -100.0), (100.0, 0.0), (0.0, 100.0), (-100.0, 0.0), (0.0, -100.0)] {
+            for _ in 0..30 {
+                anim.update(1.0 / 60.0, dx, dy);
+            }
+        }
+        assert!(anim.angle > 180.0);
+        let start_angle = anim.angle;
+        anim.end_press();
+        anim.update(0.25, 0.0, 0.0);
+        assert!((anim.angle - (start_angle + 810.0)).abs() < 1e-8);
+        anim.update(0.25, 0.0, 0.0);
+        assert!((anim.angle - super::normalize_angle(start_angle + 1080.0)).abs() < 1e-8);
+        assert!(anim.classic_spin.is_none());
+        assert!(anim.elastic_returning);
+        for _ in 0..120 {
+            anim.update(1.0 / 60.0, 0.0, 0.0);
+        }
+        assert_eq!(anim.angle, 0.0);
+    }
+
+    #[test]
+    fn a_new_press_switches_styles_without_carrying_the_previous_spin() {
+        let mut anim = CursorAnim::default();
+        anim.begin_press(AnimationStyle::Classic);
+        anim.angle = 200.0;
+        anim.end_press();
+        assert!(anim.classic_spin.is_none(), "a click must not spin");
+
+        anim.begin_press(AnimationStyle::Classic);
+        anim.drag_active = true;
+        anim.end_press();
+        assert!(anim.classic_spin.is_some());
+        anim.update(0.1, 0.0, 0.0);
+
+        let angle = anim.angle;
+        anim.begin_press(AnimationStyle::Lazer);
+        assert_eq!(anim.angle, angle);
+        assert!(anim.classic_spin.is_none());
+        anim.end_press();
+        assert!(anim.elastic_returning);
+        assert_eq!(anim.elastic_start_angle, angle);
+    }
 
     #[test]
     fn idle_animation_settles_without_perpetual_drift() {
@@ -324,7 +454,7 @@ mod tests {
         assert!((anim.angle - 180.0).abs() < 0.1, "边框角度未收敛: {}", anim.angle);
 
         // 按下不改变角度：仍向边框方向收敛，仅叠加粉色与缩放。
-        anim.begin_press();
+        anim.begin_press(AnimationStyle::Lazer);
         anim.drag_active = false;
         for _ in 0..60 {
             anim.update(1.0 / 60.0, 0.0, 0.0);
@@ -352,7 +482,7 @@ mod tests {
     #[test]
     fn press_drag_and_release_follow_original_sequence() {
         let mut anim = CursorAnim::default();
-        anim.begin_press();
+        anim.begin_press(AnimationStyle::Lazer);
         anim.update(1.0 / 60.0, 0.0, 0.0);
         assert!(anim.mouse_down);
         assert!(anim.additive_opacity > 0.0);
@@ -379,7 +509,7 @@ mod tests {
     #[test]
     fn drag_angle_accumulates_across_atan2_branch() {
         let mut anim = CursorAnim::default();
-        anim.begin_press();
+        anim.begin_press(AnimationStyle::Lazer);
         anim.drag_active = true;
 
         // 顺着按下点周围转一圈。每个方向保持若干帧，模拟真实拖动
@@ -408,7 +538,7 @@ mod tests {
     fn release_preserves_winding_and_uses_lazer_duration() {
         for angle in [200.0, -200.0, 3600.0, -3600.0, 36000.0] {
             let mut anim = CursorAnim::default();
-            anim.begin_press();
+            anim.begin_press(AnimationStyle::Lazer);
             anim.drag_active = true;
             anim.angle = angle;
             anim.end_press();
@@ -426,7 +556,7 @@ mod tests {
     #[test]
     fn drag_uses_shortest_path_and_finishes_in_120ms() {
         let mut anim = CursorAnim::default();
-        anim.begin_press();
+        anim.begin_press(AnimationStyle::Lazer);
         anim.drag_active = true;
         anim.angle = 350.0;
         let target = 350.0 + super::normalize_angle(super::drag_angle(0.0, 100.0) - 350.0);
@@ -440,12 +570,12 @@ mod tests {
     #[test]
     fn press_interrupts_return_without_angle_jump() {
         let mut anim = CursorAnim::default();
-        anim.begin_press();
+        anim.begin_press(AnimationStyle::Lazer);
         anim.angle = -1080.0;
         anim.end_press();
         anim.update(0.05, 0.0, 0.0);
         let angle = anim.angle;
-        anim.begin_press();
+        anim.begin_press(AnimationStyle::Lazer);
         assert!(!anim.elastic_returning);
         assert_eq!(anim.angle, angle);
     }
@@ -454,7 +584,7 @@ mod tests {
     fn return_timing_is_independent_of_frame_rate() {
         for fps in [30.0, 60.0, 144.0] {
             let mut anim = CursorAnim::default();
-            anim.begin_press();
+            anim.begin_press(AnimationStyle::Lazer);
             anim.angle = 3600.0;
             anim.end_press();
             let dt = 1.0 / fps;

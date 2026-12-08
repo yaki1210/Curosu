@@ -3,7 +3,7 @@
 
 use crate::log::log;
 use crate::overlay::MSG_SETTINGS_CHANGED;
-use crate::settings::Settings;
+use crate::settings::{AnimationStyle, Settings};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -726,6 +726,19 @@ impl eframe::App for SettingsApp {
                             |ui| draw_slider(ui, &mut s.cursor_opacity, 0.4..=1.0),
                         );
                     });
+                    ui.add_space(6.0);
+                    let mut lazer = s.animation_style == AnimationStyle::Lazer;
+                    draw_switch(ui, "animation_style", &mut lazer, "osu!lazer 动画");
+                    s.animation_style = if lazer {
+                        AnimationStyle::Lazer
+                    } else {
+                        AnimationStyle::Classic
+                    };
+                    ui.label(
+                        egui::RichText::new("关闭时使用经典动画，松手后转三圈再回正")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
                 });
                 ui.add_space(12.0);
 

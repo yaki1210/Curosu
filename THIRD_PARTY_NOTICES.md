@@ -28,3 +28,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Achievement artwork
+
+The Hamster Wheel badge in `assets/hamster-wheel.png` is the original
+[osu! Hamster Wheel 2× medal artwork](https://assets.ppy.sh/medals/web/all-secret-hamsterwheel@2x.png)
+from ppy.
+
+## Achievement sound
+
+`assets/medal-get.wav` is ppy's original [osu!lazer medal unlock sound](https://github.com/ppy/osu-resources/blob/master/osu.Game.Resources/Samples/MedalSplash/medal-get.mp3),
+decoded from MP3 to PCM WAV. The sound is distributed under
+[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). See the
+[upstream licence and disclaimers](https://github.com/ppy/osu-resources/blob/master/LICENCE.md).

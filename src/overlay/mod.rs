@@ -1,14 +1,17 @@
 //! 覆盖层窗口：跟随鼠标的 160px 点击穿透置顶窗口 + 帧循环 + 悬停检测 + 任务栏预览修复。
 //! 移植自 C# MainWindow.cs。
 
+mod achievement;
+mod achievement_popup;
 pub mod anim;
 pub mod hook;
 pub mod render;
 
 use crate::audio::TapPlayer;
 use crate::log::log;
-use crate::settings::Settings;
+use crate::settings::{AnimationStyle, Settings};
 use crate::system_cursor;
+use achievement::HundredTurns;
 use anim::{CursorAnim, CursorGeometry};
 use render::{decode_png, Compositor, CursorTextures};
 use std::sync::{Arc, Mutex};
@@ -63,7 +66,9 @@ struct Overlay {
     textures: CursorTextures,
     geom: CursorGeometry,
     cursor_opacity: f64,
+    animation_style: AnimationStyle,
     anim: CursorAnim,
+    hundred_turns: HundredTurns,
     settings: Arc<Mutex<Settings>>,
     tap: TapPlayer,
     hover: TapPlayer,
@@ -230,9 +235,9 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         };
         RegisterClassW(&wc);
 
-        let (geom, cursor_opacity) = {
+        let (geom, cursor_opacity, animation_style) = {
             let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-            (anim::geometry_for_width(s.cursor_width), s.cursor_opacity)
+            (anim::geometry_for_width(s.cursor_width), s.cursor_opacity, s.animation_style)
         };
         let win_w = geom.window_size.ceil() as i32;
         let win_h = geom.window_size.ceil() as i32;
@@ -271,7 +276,9 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             textures,
             geom,
             cursor_opacity,
+            animation_style,
             anim: CursorAnim::default(),
+            hundred_turns: HundredTurns::load(),
             settings,
             tap,
             hover,
@@ -352,16 +359,19 @@ impl Overlay {
         let now = now_seconds();
         self.update_secure_desktop_state(now);
         if self.suspended_for_secure_desktop {
+            self.hundred_turns.cancel_tracking();
             return;
         }
         self.update_fullscreen_state(now);
         if self.suspended_for_fullscreen {
+            self.hundred_turns.cancel_tracking();
             return;
         }
         // 即使钩子失效或覆盖层暂停，也要用当前位置判断是否离开预览。
         hook::poll_position();
         self.update_taskbar_preview_state(now);
         if self.suspended_for_taskbar_preview {
+            self.hundred_turns.cancel_tracking();
             return;
         }
         let mut dt = now - self.last_frame_time;
@@ -391,12 +401,18 @@ impl Overlay {
         let previous_anim = self.anim;
         self.anim.update(dt, dx / self.dpi_scale, dy / self.dpi_scale);
         // lazer Update: float the rotation origin once distance exceeds 60 logical units.
-        if self.anim.mouse_down && dx.hypot(dy) > 60.0 * self.dpi_scale {
+        if self.anim.mouse_down
+            && self.anim.style() == AnimationStyle::Lazer
+            && dx.hypot(dy) > 60.0 * self.dpi_scale
+        {
             let amount = (0.04 / (dt * 1000.0)).clamp(0.0, 1.0);
             self.down_start.0 += dx * amount;
             self.down_start.1 += dy * amount;
         }
         self.render_frame(self.anim.visual_changed_from(&previous_anim), now);
+        if self.hundred_turns.finish_return(self.anim.is_idle()) {
+            achievement::present((cx, cy));
+        }
     }
 
     /// UAC 默认切换到 Winlogon 安全桌面；普通进程不能访问该桌面，覆盖层也
@@ -608,6 +624,7 @@ impl Overlay {
             };
             self.begin_press(position);
         }
+        self.hundred_turns.sample(hook::cursor_pos());
         if end {
             self.end_press();
         }
@@ -629,7 +646,10 @@ impl Overlay {
         if self.anim.mouse_down && self.anim.drag_active {
             return;
         }
-        self.anim.begin_press();
+        if !self.anim.mouse_down && self.animation_style == AnimationStyle::Lazer {
+            self.hundred_turns.begin(position, self.dpi_scale);
+        }
+        self.anim.begin_press(self.animation_style);
         let (cx, cy) = position;
         self.down_start = (cx as f64, cy as f64);
         self.force_topmost = true;
@@ -637,6 +657,7 @@ impl Overlay {
     }
 
     fn end_press(&mut self) {
+        self.hundred_turns.release();
         self.anim.end_press();
         self.play_tap(0.8);
         self.force_topmost = true;
@@ -647,7 +668,10 @@ impl Overlay {
             let (cx, cy) = hook::cursor_pos();
             let dx = cx as f64 - self.down_start.0;
             let dy = cy as f64 - self.down_start.1;
-            let threshold = 80.0 * self.dpi_scale;
+            let threshold = match self.anim.style() {
+                AnimationStyle::Lazer => 80.0,
+                AnimationStyle::Classic => self.geom.cursor_width,
+            } * self.dpi_scale;
             if (dx * dx + dy * dy) > threshold * threshold {
                 self.anim.drag_active = true;
             }
@@ -901,6 +925,7 @@ impl Overlay {
             self.frame_ready = false;
             unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         } else {
+            self.hundred_turns.cancel_tracking();
             self.suspended_for_secure_desktop = false;
             self.suspended_for_fullscreen = false;
             self.suspended_for_taskbar_preview = false;
@@ -928,6 +953,7 @@ impl Overlay {
         self.hover.set_enabled(s.hover_sound_enabled);
         self.hover.set_volume(s.hover_sound_volume);
         crate::autostart::apply(s.auto_start);
+        self.animation_style = s.animation_style;
         if (self.cursor_opacity - s.cursor_opacity).abs() > 0.001 {
             self.cursor_opacity = s.cursor_opacity;
             self.frame_ready = false;
@@ -1154,11 +1180,11 @@ mod shell_cursor_tests {
 
 #[cfg(test)]
 mod mouse_input_tests {
-    use super::{mouse_button_actions, CursorAnim};
+    use super::{mouse_button_actions, AnimationStyle, CursorAnim};
 
     fn frame(anim: &mut CursorAnim, press_event: bool, held: bool) {
         let (begin, end) = mouse_button_actions(anim.mouse_down, press_event, held);
-        if begin { anim.begin_press(); }
+        if begin { anim.begin_press(AnimationStyle::Lazer); }
         if end { anim.end_press(); }
         anim.update(1.0 / 60.0, 0.0, 0.0);
     }
