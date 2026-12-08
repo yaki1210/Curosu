@@ -76,7 +76,7 @@ struct Overlay {
     force_topmost: bool,
     dpi_scale: f64,
     dpi_monitor: HMONITOR,
-    down_start: (i32, i32),
+    down_start: (f64, f64),
     last_cursor_handle: *mut core::ffi::c_void,
     baseline_normal_handle: *mut core::ffi::c_void,
     was_hovering: bool,
@@ -282,7 +282,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             force_topmost: true,
             dpi_scale: 1.0,
             dpi_monitor: std::ptr::null_mut(),
-            down_start: (0, 0),
+            down_start: (0.0, 0.0),
             last_cursor_handle: std::ptr::null_mut(),
             baseline_normal_handle: std::ptr::null_mut(),
             was_hovering: false,
@@ -384,9 +384,15 @@ impl Overlay {
         // 钩子健康监测：超时无回调且光标在动 → 自动重装。
         self.check_hook_health(now);
         let (cx, cy) = hook::cursor_pos();
-        let (dx, dy) = (cx - self.down_start.0, cy - self.down_start.1);
+        let (dx, dy) = (cx as f64 - self.down_start.0, cy as f64 - self.down_start.1);
         let previous_anim = self.anim;
-        self.anim.update(dt, dx as f64, dy as f64);
+        self.anim.update(dt, dx / self.dpi_scale, dy / self.dpi_scale);
+        // lazer Update: float the rotation origin once distance exceeds 60 logical units.
+        if self.anim.mouse_down && dx.hypot(dy) > 60.0 * self.dpi_scale {
+            let amount = (0.04 / (dt * 1000.0)).clamp(0.0, 1.0);
+            self.down_start.0 += dx * amount;
+            self.down_start.1 += dy * amount;
+        }
         self.render_frame(self.anim.visual_changed_from(&previous_anim), now);
     }
 
@@ -547,21 +553,21 @@ impl Overlay {
     }
 
     fn update_mouse_state(&mut self) {
-        if self.mouse_hook_active {
-            if hook::take_press() {
-                self.begin_press();
-            }
-            if hook::take_release() {
-                self.end_press();
-            }
-        } else {
-            // 回退：轮询 GetCursorInfo + GetAsyncKeyState
-            let pressed = unsafe { (GetAsyncKeyState(0x01) as i32 & 0x8000) != 0 };
-            if pressed && !self.anim.mouse_down {
-                self.begin_press();
-            } else if !pressed && self.anim.mouse_down {
-                self.end_press();
-            }
+        // 钩子只提供快速点击及按下坐标；真实按键状态始终参与校正，
+        // 避免丢失 MouseUp / 钩子静默失效 / 暂停恢复后永久保持按下。
+        let press_event = hook::take_press();
+        let held = any_mouse_button_pressed();
+        let (begin, end) = mouse_button_actions(self.anim.mouse_down, press_event, held);
+        if begin {
+            let position = if press_event {
+                hook::press_pos()
+            } else {
+                hook::cursor_pos()
+            };
+            self.begin_press(position);
+        }
+        if end {
+            self.end_press();
         }
 
         // Win 键按下强制置顶
@@ -577,16 +583,13 @@ impl Overlay {
         self.update_hover();
     }
 
-    fn begin_press(&mut self) {
+    fn begin_press(&mut self, position: (i32, i32)) {
+        if self.anim.mouse_down && self.anim.drag_active {
+            return;
+        }
         self.anim.begin_press();
-        // 钩子激活时用事件级坐标（对齐 C# BeginPress(data.pt)）；
-        // 回退轮询模式没有按下事件，只能取当前光标位置。
-        let (cx, cy) = if self.mouse_hook_active {
-            hook::press_pos()
-        } else {
-            hook::cursor_pos()
-        };
-        self.down_start = (cx, cy);
+        let (cx, cy) = position;
+        self.down_start = (cx as f64, cy as f64);
         self.force_topmost = true;
         self.play_tap(1.0);
     }
@@ -600,10 +603,10 @@ impl Overlay {
     fn update_drag(&mut self) {
         if self.anim.mouse_down && !self.anim.drag_active {
             let (cx, cy) = hook::cursor_pos();
-            let dx = cx - self.down_start.0;
-            let dy = cy - self.down_start.1;
-            let threshold = self.geom.cursor_width * self.dpi_scale;
-            if (dx * dx + dy * dy) as f64 > threshold * threshold {
+            let dx = cx as f64 - self.down_start.0;
+            let dy = cy as f64 - self.down_start.1;
+            let threshold = 80.0 * self.dpi_scale;
+            if (dx * dx + dy * dy) > threshold * threshold {
                 self.anim.drag_active = true;
             }
         }
@@ -966,7 +969,7 @@ unsafe fn is_desktop_shell_window(hwnd: HWND) -> bool {
     matches!(
         window_class_name(hwnd).as_deref(),
         Some("Progman") | Some("WorkerW")
-    )
+    ) || is_shell_menu_window(hwnd)
 }
 
 /// Win+Shift+S 的全屏选区由系统截图宿主显示。它不是游戏全屏，因此保持
@@ -1059,6 +1062,22 @@ unsafe fn window_executable_name(hwnd: HWND) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
+/// Windows 10/11 的开始菜单和搜索独立于 Explorer 运行。
+/// 同时校验进程和窗口类，避免把系统菜单误判成全屏应用并隐藏动画光标。
+unsafe fn is_shell_menu_window(hwnd: HWND) -> bool {
+    let Some(class_name) = window_class_name(hwnd) else { return false; };
+    if !matches!(class_name.as_str(), "Windows.UI.Core.CoreWindow" | "Windows.UI.Composition.DesktopWindowContentBridge" | "XamlExplorerHostIslandWindow") {
+        return false;
+    }
+    window_executable_name(hwnd).as_deref().is_some_and(is_shell_menu_executable)
+}
+
+fn is_shell_menu_executable(executable: &str) -> bool {
+    ["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe", "SearchUI.exe"]
+        .iter()
+        .any(|name| executable.eq_ignore_ascii_case(name))
+}
+
 /// `TaskListThumbnailWnd` 是传统与当前 Shell 都会使用的缩略图宿主类。
 /// 它存在时直接用真实窗口矩形命中，不再依赖猜测的预览高度。
 unsafe fn is_cursor_over_taskbar_preview_window() -> bool {
@@ -1082,4 +1101,81 @@ unsafe fn cursor_window_or_root_matches(matches: fn(&str) -> bool) -> bool {
 
 fn is_taskbar_preview_window_class(class_name: &str) -> bool {
     class_name.starts_with("TaskListThumbnail") || class_name.starts_with("TaskListThumb")
+}
+
+/// 保留一帧内已完成的短点击，同时用当前状态补偿丢失的按下/抬起事件。
+fn mouse_button_actions(was_down: bool, press_event: bool, held: bool) -> (bool, bool) {
+    let begin = press_event || (held && !was_down);
+    let end = !held && (was_down || begin);
+    (begin, end)
+}
+
+/// lazer only returns after the last held mouse button is released.
+fn any_mouse_button_pressed() -> bool {
+    [0x01, 0x02, 0x04, 0x05, 0x06]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(key) as u16 & 0x8000 != 0 })
+}
+
+#[cfg(test)]
+mod shell_cursor_tests {
+    #[test]
+    fn recognizes_start_and_search_hosts() {
+        for name in ["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe", "SearchUI.exe", "searchhost.EXE"] {
+            assert!(super::is_shell_menu_executable(name));
+        }
+        for name in ["explorer.exe", "ApplicationFrameHost.exe", "chrome.exe", "MySearchHost.exe", ""] {
+            assert!(!super::is_shell_menu_executable(name));
+        }
+    }
+}
+
+#[cfg(test)]
+mod mouse_input_tests {
+    use super::{mouse_button_actions, CursorAnim};
+
+    fn frame(anim: &mut CursorAnim, press_event: bool, held: bool) {
+        let (begin, end) = mouse_button_actions(anim.mouse_down, press_event, held);
+        if begin { anim.begin_press(); }
+        if end { anim.end_press(); }
+        anim.update(1.0 / 60.0, 0.0, 0.0);
+    }
+
+    #[test]
+    fn missed_release_recovers_without_another_mouse_event() {
+        let mut anim = CursorAnim::default();
+        frame(&mut anim, true, true);
+        assert!(anim.mouse_down);
+        // No release notification: only the physical state changes.
+        frame(&mut anim, false, false);
+        assert!(!anim.mouse_down);
+        for _ in 0..120 { frame(&mut anim, false, false); }
+        assert_eq!(anim.scale_value, 1.0);
+        assert_eq!(anim.additive_opacity, 0.0);
+    }
+
+    #[test]
+    fn multiple_buttons_remain_pressed_until_last_button_released() {
+        let mut anim = CursorAnim::default();
+        frame(&mut anim, true, true);
+        frame(&mut anim, true, true);
+        frame(&mut anim, false, true); // One button released, another still held.
+        assert!(anim.mouse_down);
+        frame(&mut anim, false, false);
+        assert!(!anim.mouse_down);
+    }
+
+    #[test]
+    fn short_click_and_stale_press_do_not_leave_pressed_state() {
+        assert_eq!(mouse_button_actions(false, true, false), (true, true));
+        let mut anim = CursorAnim::default();
+        frame(&mut anim, true, false);
+        assert!(!anim.mouse_down);
+        // Hook lost the down edge; polling also recovers a currently held button.
+        frame(&mut anim, false, true);
+        assert!(anim.mouse_down);
+        frame(&mut anim, false, false);
+        assert!(!anim.mouse_down);
+        assert_eq!(mouse_button_actions(false, false, false), (false, false));
+    }
 }
