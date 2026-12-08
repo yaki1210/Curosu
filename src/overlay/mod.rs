@@ -55,6 +55,7 @@ pub const MSG_SETTINGS_CHANGED: u32 = WM_APP + 4;
 const FRAME_MS: u32 = 8;
 const INPUT_DESKTOP_CHECK_INTERVAL_S: f64 = 0.25;
 const FULLSCREEN_CHECK_INTERVAL_S: f64 = 0.25;
+const TASKBAR_PREVIEW_TRANSITION_S: f64 = 1.0;
 
 struct Overlay {
     hwnd: HWND,
@@ -71,6 +72,7 @@ struct Overlay {
     suspended_for_secure_desktop: bool,
     suspended_for_fullscreen: bool,
     suspended_for_taskbar_preview: bool,
+    recent_taskbar_hover: Option<(u32, f64)>,
     last_input_desktop_check_s: f64,
     last_fullscreen_check_s: f64,
     force_topmost: bool,
@@ -277,6 +279,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             suspended_for_secure_desktop: false,
             suspended_for_fullscreen: false,
             suspended_for_taskbar_preview: false,
+            recent_taskbar_hover: None,
             last_input_desktop_check_s: f64::NEG_INFINITY,
             last_fullscreen_check_s: f64::NEG_INFINITY,
             force_topmost: true,
@@ -355,7 +358,9 @@ impl Overlay {
         if self.suspended_for_fullscreen {
             return;
         }
-        self.update_taskbar_preview_state();
+        // 即使钩子失效或覆盖层暂停，也要用当前位置判断是否离开预览。
+        hook::poll_position();
+        self.update_taskbar_preview_state(now);
         if self.suspended_for_taskbar_preview {
             return;
         }
@@ -376,8 +381,6 @@ impl Overlay {
                 self.force_topmost = true;
             }
         }
-        // 位置与钩子存活解耦：钩子被系统静默摘除时位置仍每帧刷新。
-        hook::poll_position();
         // 按光标所在显示器实时求 DPI（修复跨显示器/事件丢失时的右下偏移）。
         self.update_dpi();
         self.update_mouse_state();
@@ -419,6 +422,7 @@ impl Overlay {
             self.suspended_for_secure_desktop = true;
             self.suspended_for_fullscreen = false;
             self.suspended_for_taskbar_preview = false;
+            self.recent_taskbar_hover = None;
             system_cursor::restore();
             if !system_cursor::install_static_fallback(self.geom.cursor_width * self.dpi_scale) {
                 log("UAC fallback cursor installation failed; using the user's cursor scheme");
@@ -466,6 +470,7 @@ impl Overlay {
             log("fullscreen foreground entered; restoring user's system cursor");
             self.suspended_for_fullscreen = true;
             self.suspended_for_taskbar_preview = false;
+            self.recent_taskbar_hover = None;
             system_cursor::restore();
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         } else if !fullscreen && self.suspended_for_fullscreen {
@@ -482,14 +487,51 @@ impl Overlay {
         }
     }
 
-    /// 仅在鼠标实际命中 DWM 任务栏缩略图窗口时隐藏覆盖层。任务栏本体仍保留
-    /// 动画覆盖层；缩略图中则恢复用户自己的默认系统光标。
-    fn update_taskbar_preview_state(&mut self) {
-        let over_preview = unsafe { is_cursor_over_taskbar_preview_window() };
+    /// 在任务栏缩略图内用 Windows 绘制静态 Curosu 光标。
+    fn update_taskbar_preview_state(&mut self, now: f64) {
+        let (cx, cy) = hook::cursor_pos();
+        let over_preview = unsafe {
+            let window = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x: cx, y: cy });
+            if window.is_null() {
+                false
+            } else {
+                let root = GetAncestor(window, GA_ROOT);
+                let root = if root.is_null() { window } else { root };
+                let root_class = window_class_name(root);
+                match root_class.as_deref() {
+                    Some("Shell_TrayWnd" | "Shell_SecondaryTrayWnd") => {
+                        let mut process_id = 0;
+                        GetWindowThreadProcessId(root, &mut process_id);
+                        self.recent_taskbar_hover = Some((process_id, now));
+                        false
+                    }
+                    Some("XamlExplorerHostIslandWindow" | "XamlExplorerHostIslandWindow_WASDK") => {
+                        // XAML 宿主也用于其他弹窗。只接受从同进程任务栏进入的宿主。
+                        self.recent_taskbar_hover.is_some_and(|(taskbar_pid, last_hover)| {
+                            let mut process_id = 0;
+                            GetWindowThreadProcessId(root, &mut process_id);
+                            process_id != 0
+                                && process_id == taskbar_pid
+                                && (self.suspended_for_taskbar_preview
+                                    || now - last_hover <= TASKBAR_PREVIEW_TRANSITION_S)
+                        })
+                    }
+                    _ => root_class.as_deref().is_some_and(is_taskbar_preview_window_class)
+                        || (root != window
+                            && window_class_name(window)
+                                .as_deref()
+                                .is_some_and(is_taskbar_preview_window_class)),
+                }
+            }
+        };
         if over_preview && !self.suspended_for_taskbar_preview {
-            log("taskbar thumbnail entered; restoring user's system cursor");
+            log("taskbar thumbnail entered; switching to static Curosu cursor");
             self.suspended_for_taskbar_preview = true;
+            self.update_dpi();
             system_cursor::restore();
+            if !system_cursor::install_static_fallback(self.geom.cursor_width * self.dpi_scale) {
+                system_cursor::restore_force();
+            }
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         } else if !over_preview && self.suspended_for_taskbar_preview {
             log("taskbar thumbnail left; restoring cursor overlay");
@@ -862,6 +904,7 @@ impl Overlay {
             self.suspended_for_secure_desktop = false;
             self.suspended_for_fullscreen = false;
             self.suspended_for_taskbar_preview = false;
+            self.recent_taskbar_hover = None;
             hook::uninstall();
             self.mouse_hook_active = false;
             system_cursor::restore();
@@ -1078,29 +1121,8 @@ fn is_shell_menu_executable(executable: &str) -> bool {
         .any(|name| executable.eq_ignore_ascii_case(name))
 }
 
-/// `TaskListThumbnailWnd` 是传统与当前 Shell 都会使用的缩略图宿主类。
-/// 它存在时直接用真实窗口矩形命中，不再依赖猜测的预览高度。
-unsafe fn is_cursor_over_taskbar_preview_window() -> bool {
-    cursor_window_or_root_matches(is_taskbar_preview_window_class)
-}
-
-unsafe fn cursor_window_or_root_matches(matches: fn(&str) -> bool) -> bool {
-    let (cx, cy) = hook::cursor_pos();
-    let window = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x: cx, y: cy });
-    if window.is_null() {
-        return false;
-    }
-    if window_class_name(window).as_deref().is_some_and(matches) {
-        return true;
-    }
-    let root = GetAncestor(window, GA_ROOT);
-    !root.is_null()
-        && root != window
-        && window_class_name(root).as_deref().is_some_and(matches)
-}
-
 fn is_taskbar_preview_window_class(class_name: &str) -> bool {
-    class_name.starts_with("TaskListThumbnail") || class_name.starts_with("TaskListThumb")
+    class_name.starts_with("TaskListThumb")
 }
 
 /// 保留一帧内已完成的短点击，同时用当前状态补偿丢失的按下/抬起事件。
