@@ -1,4 +1,5 @@
 //! 快速往复移动时短暂突出光标。只有放大模式会改变主光标的绘制尺寸。
+mod arrow;
 mod layer;
 mod trail;
 
@@ -65,6 +66,7 @@ pub(super) struct Locator {
     effect: LocatorEffect,
     layer: Option<Layer>,
     trail: Trail,
+    arrow: arrow::Motion,
     previous: Option<((i32, i32), f64, f64)>,
     horizontal: Sweeps,
     vertical: Sweeps,
@@ -133,9 +135,17 @@ impl Locator {
         if scale != dpi || dx * dx + dy * dy > 360.0 * 360.0 {
             self.horizontal = Sweeps::default();
             self.vertical = Sweeps::default();
+            if self.effect == LocatorEffect::Arrow {
+                self.reset();
+                return false;
+            }
         } else {
             let horizontal = self.horizontal.sample(dx, dy, now);
             let vertical = self.vertical.sample(dy, dx, now);
+            if self.effect == LocatorEffect::Arrow {
+                self.progress = self.arrow.update((dx, dy), dt, now, horizontal || vertical);
+                return false;
+            }
             if horizontal || vertical {
                 self.last_shake = Some(now);
             }
@@ -149,6 +159,9 @@ impl Locator {
     }
 
     fn intensity(&self) -> f64 {
+        if self.effect == LocatorEffect::Arrow {
+            return self.progress;
+        }
         self.progress * self.progress * (3.0 - 2.0 * self.progress)
     }
 
@@ -238,6 +251,7 @@ mod tests {
             LocatorEffect::Spotlight,
             LocatorEffect::Crosshair,
             LocatorEffect::Trail,
+            LocatorEffect::Arrow,
         ] {
             for (vertical, dpi) in [(false, 1.0), (true, 1.5), (false, 2.0)] {
                 let mut locator = Locator::new(effect);
@@ -342,6 +356,7 @@ mod tests {
             LocatorEffect::Spotlight,
             LocatorEffect::Crosshair,
             LocatorEffect::Trail,
+            LocatorEffect::Arrow,
         ] {
             let mut locator = Locator::new(effect);
             let base = geometry_for_width(30.0);

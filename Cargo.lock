@@ -822,6 +822,7 @@ dependencies = [
  "png 0.17.16",
  "serde",
  "serde_json",
+ "tiny-skia",
  "windows-sys 0.59.0",
  "winit",
 ]

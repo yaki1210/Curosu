@@ -17,7 +17,8 @@ Curosu 基于 [OsuCursirWin](https://github.com/xyc-233/OsuCursirWin)，使用 R
 - 自绘 osu! 风格光标覆盖层，隐藏 Windows 系统光标
 - 按下时缩放并发光，拖动时跟随鼠标旋转
 - 设置中可切换松手动画：osu!lazer 模式直接弹性回正，经典模式在拖动松手后先转 3 圈再回正
-- “光标”分区的“晃动鼠标定位”默认关闭。开启后可在“定位效果”中选择光标放大、聚光灯、十字准星或鼠标拖尾。快速左右或上下晃动鼠标即可触发，按住鼠标或前台应用全屏时不触发。
+- “光标”分区的“晃动鼠标定位”默认关闭。开启后可在“定位效果”中选择光标放大、聚光灯、十字准星、鼠标拖尾或白色直箭头。快速左右或上下晃动鼠标即可触发，按住鼠标或前台应用全屏时不触发。
+  - 白色直箭头带着惯性跟随光标转向，移动越快，箭杆拉得越长。停下后，箭杆回弹，箭头朝光标尖端轻点两下。
 - 支持按程序设置动画光标，全屏时仍显示，或在自带光标的游戏中始终隐藏
 - 20 枚本地隐藏成就，按每行 4 枚排列。3 枚使用 osu! 原版 2× 图标，1 枚改编自 Flashlight 奖章，其余 16 枚为 Curosu 原创图标。点击已解锁的奖章可重播动画
 - 支持敲击音效、悬停音效、音量调节和窗口拉伸提示
@@ -31,7 +32,7 @@ Curosu 基于 [OsuCursirWin](https://github.com/xyc-233/OsuCursirWin)，使用 R
 
 | 奖章 | Curosu 中的解锁条件 |
 | --- | --- |
-| Where Am I? | 开启“晃动鼠标定位”，2 秒内左右或上下快速晃动鼠标 10 次。首次移动确定方向，之后每次反向移动至少 44 个逻辑像素计 1 次。四种定位效果均可。 |
+| Where Am I? | 开启“晃动鼠标定位”，2 秒内左右或上下快速晃动鼠标 10 次。首次移动确定方向，之后每次反向移动至少 44 个逻辑像素计 1 次。任意定位效果均可。 |
 | Rhythm Is Just a Click Away | 保持稳定节奏，连续点击鼠标 16 次。左右键都算。 |
 | Perfect Orbit | 按住鼠标，保持半径稳定，绕按下点连续同向转 10 圈。两种动画模式都可以。 |
 | Cyclone | 使用 osu!lazer 动画，按住鼠标，绕按下点连续同向转至少 3 圈，其中任意一整圈达到 477 RPM 即可。顺逆时针均可，小幅回摆只扣除角度。 |
@@ -104,7 +105,7 @@ GitHub Actions 会在推送到 `main` 时构建 artifact，并在推送 `v*` tag
 | `cursor_width` | 光标宽度（16–64 px） | `30` |
 | `animation_style` | 动画风格（`"lazer"` 或 `"classic"`） | `"lazer"` |
 | `shake_to_locate` | 晃动鼠标定位 | `false` |
-| `locator_effect` | 定位效果（`"magnify"` 放大、`"spotlight"` 聚光灯、`"crosshair"` 十字准星、`"trail"` 拖尾） | `"magnify"` |
+| `locator_effect` | 定位效果（`"magnify"` 放大、`"spotlight"` 聚光灯、`"crosshair"` 十字准星、`"trail"` 拖尾、`"arrow"` 白色直箭头） | `"magnify"` |
 | `tap_sound_enabled` | 敲击音效 | `true` |
 | `tap_sound_volume` | 敲击音量（0–1） | `1.0` |
 | `hover_sound_enabled` | 悬停音效 | `true` |

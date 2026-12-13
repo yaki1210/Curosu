@@ -10,11 +10,12 @@ const DROPDOWN_ROW: f32 = 52.0;
 const USAGE_ROW: f32 = 36.0;
 const SECTIONS: [&str; 4] = ["光标", "音效", "系统", "成就"];
 const APP_SECTIONS: [&str; 2] = ["添加规则", "规则列表"];
-const LOCATOR_EFFECTS: [(&str, LocatorEffect); 4] = [
+const LOCATOR_EFFECTS: [(&str, LocatorEffect); 5] = [
     ("光标放大", LocatorEffect::Magnify),
     ("聚光灯", LocatorEffect::Spotlight),
     ("十字准星", LocatorEffect::Crosshair),
     ("鼠标拖尾", LocatorEffect::Trail),
+    ("白色直箭头", LocatorEffect::Arrow),
 ];
 
 fn section_tops(show_effect: bool, usage_row: bool) -> [f32; 4] {
@@ -578,6 +579,7 @@ fn main_sections(
     let animation = cursor || hit("松手动画 osu!lazer 经典 回弹 旋转");
     let locate = cursor
         || hit("晃动鼠标定位 快速晃动 查找鼠标 找到鼠标 寻找光标 放大指针 摇动 定位效果 光标拖尾")
+        || hit("惯性追踪 弹簧伸缩 漫画箭头")
         || LOCATOR_EFFECTS.iter().any(|(label, _)| hit(label));
     if size || opacity || animation || locate {
         found = true;
@@ -1330,6 +1332,10 @@ mod tests {
             "聚光灯",
             "十字准星",
             "鼠标拖尾",
+            "白色直箭头",
+            "箭头",
+            "追踪",
+            "伸缩",
         ] {
             app.view.main.query = query.to_owned();
             let labels = frame(&ctx, &mut app, &mut s, false, vec![]);
@@ -1413,7 +1419,7 @@ mod tests {
         assert!(!s.shake_to_locate);
         assert!(!ctx.memory(|m| m.any_popup_open()));
         click(&mut s, pos2(510.0, 204.0));
-        assert_eq!(s.locator_effect, LocatorEffect::Trail);
+        assert_eq!(s.locator_effect, LocatorEffect::Arrow);
         click(&mut s, pos2(557.0, 245.0));
         assert_eq!(s.locator_effect, LocatorEffect::Magnify);
         assert!(s.shake_to_locate);

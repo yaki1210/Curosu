@@ -1,5 +1,5 @@
 //! 定位期间临时创建的穿透层。它位于光标后方，既不接收输入也不改变窗口焦点。
-use super::{Locator, LocatorEffect};
+use super::{arrow::Frame, Locator, LocatorEffect};
 use crate::overlay::surface::{alpha_byte, over, premultiply, Surface};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(super) struct Layer {
     hwnd: HWND,
     monitor: RECT,
-    ring_radius: f32,
+    cursor_height: f32,
+    last_arrow: Option<Frame>,
     surface: Option<Surface>,
     last: Option<((i32, i32), u8)>,
 }
@@ -63,7 +64,8 @@ impl Layer {
             Some(Self {
                 hwnd,
                 monitor: info.rcMonitor,
-                ring_radius: (cursor_height as f32 + 10.0).max(42.0),
+                cursor_height: cursor_height as f32,
+                last_arrow: None,
                 surface: None,
                 last: None,
             })
@@ -85,17 +87,29 @@ impl Layer {
             return false;
         }
         let alpha = alpha_byte(locator.intensity() as f32) as u8;
-        let trail = locator.effect == LocatorEffect::Trail;
-        if !trail && self.last == Some((position, alpha)) {
-            return true;
-        }
-        let region = if trail {
-            let Some(bounds) = locator.trail.bounds(dpi) else {
-                return false;
-            };
-            trail_region(self.monitor, bounds)
-        } else {
-            self.monitor
+        let region = match locator.effect {
+            LocatorEffect::Arrow => {
+                let frame = locator.arrow.frame(
+                    self.monitor,
+                    position,
+                    dpi as f32,
+                    self.cursor_height,
+                    self.last_arrow.as_ref(),
+                );
+                if self.last == Some((position, alpha)) && self.last_arrow == Some(frame) {
+                    return true;
+                }
+                self.last_arrow = Some(frame);
+                local_region(self.monitor, frame.bounds(position))
+            }
+            LocatorEffect::Trail => {
+                let Some(bounds) = locator.trail.bounds(dpi) else {
+                    return false;
+                };
+                local_region(self.monitor, bounds)
+            }
+            _ if self.last == Some((position, alpha)) => return true,
+            _ => self.monitor,
         };
         let (w, h) = (region.right - region.left, region.bottom - region.top);
         let origin = (region.left, region.top);
@@ -106,7 +120,9 @@ impl Layer {
         let Some(surface) = &mut self.surface else {
             return false;
         };
-        if trail {
+        if let Some(arrow) = self.last_arrow {
+            arrow.draw(surface, point);
+        } else if locator.effect == LocatorEffect::Trail {
             let pixels = surface.pixels();
             pixels.fill(0);
             locator.trail.draw(pixels, (w, h), origin, dpi, now);
@@ -118,7 +134,7 @@ impl Layer {
                 previous,
                 point,
                 dpi as f32,
-                self.ring_radius,
+                (self.cursor_height + 10.0).max(42.0),
             );
         }
         let blend = BLENDFUNCTION {
@@ -172,8 +188,8 @@ impl Drop for Layer {
     }
 }
 
-// 烟迹只更新轨迹占据的小区域，尺寸按块取整，避免每移动一个像素就重建 DIB。
-fn trail_region(monitor: RECT, (l, t, r, b): (i32, i32, i32, i32)) -> RECT {
+// 烟迹和箭头只更新局部区域，尺寸按块取整，避免每移动一个像素就重建 DIB。
+fn local_region(monitor: RECT, (l, t, r, b): (i32, i32, i32, i32)) -> RECT {
     let w = ((r - l + 127) / 128 * 128).min(monitor.right - monitor.left);
     let h = ((b - t + 127) / 128 * 128).min(monitor.bottom - monitor.top);
     let left = (l + (r - l - w) / 2).clamp(monitor.left, monitor.right - w);
@@ -310,10 +326,10 @@ mod tests {
             right: 0,
             bottom: 520,
         };
-        let r = trail_region(monitor, (-1930, 440, -1710, 538));
+        let r = local_region(monitor, (-1930, 440, -1710, 538));
         assert_eq!((r.left, r.bottom), (-1920, 520));
         assert!(r.right >= -1710 && r.top <= 440);
-        let r = trail_region(monitor, (-2600, -800, 320, 625));
+        let r = local_region(monitor, (-2600, -800, 320, 625));
         assert_eq!((r.left, r.top, r.right, r.bottom), (-1920, -560, 0, 520));
     }
 }

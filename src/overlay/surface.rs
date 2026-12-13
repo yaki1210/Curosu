@@ -59,6 +59,20 @@ impl Surface {
         // The selected top-down, 32-bit DIB is valid until this surface is dropped.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.w as usize * self.h as usize) }
     }
+
+    /// 直接借用 32 位 DIB。写入 tiny-skia 时颜色需按 Windows 的 BGRA 顺序传入。
+    pub(super) fn pixmap(&mut self) -> tiny_skia::PixmapMut<'_> {
+        let (w, h) = (self.w as u32, self.h as u32);
+        let pixels = self.pixels();
+        // 每行恰好 w 个 u32，字节视图与原像素独占借用同一段内存。
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                pixels.as_mut_ptr().cast(),
+                std::mem::size_of_val(pixels),
+            )
+        };
+        tiny_skia::PixmapMut::from_bytes(bytes, w, h).expect("valid 32-bit DIB")
+    }
 }
 
 impl Drop for Surface {

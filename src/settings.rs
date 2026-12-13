@@ -28,6 +28,7 @@ pub enum LocatorEffect {
     Spotlight,
     Crosshair,
     Trail,
+    Arrow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +231,7 @@ mod tests {
             (LocatorEffect::Spotlight, "spotlight"),
             (LocatorEffect::Crosshair, "crosshair"),
             (LocatorEffect::Trail, "trail"),
+            (LocatorEffect::Arrow, "arrow"),
         ] {
             settings.locator_effect = effect;
             let saved = serde_json::to_value(&settings).unwrap();
