@@ -3,13 +3,13 @@
 //! 移植自 C# 的 WPF 渲染管线（两层 Image 叠加 + RotateTransform/ScaleTransform）。
 
 use super::anim::{CursorAnim, CursorGeometry};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     HDC, HGDIOBJ,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, UpdateLayeredWindow, ULW_ALPHA};
+use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 /// 解码后的 RGBA8 位图。
 pub struct Texture {
@@ -21,7 +21,7 @@ pub struct Texture {
 impl Texture {
     /// 采样（双线性）。返回直线（非预乘）RGBA，范围 [0,1]。
     /// 使用 f32 足够覆盖 8-bit 纹理，同时明显降低软件合成的浮点开销。
-    fn sample(&self, px: f32, py: f32) -> (f32, f32, f32, f32) {
+    pub(super) fn sample(&self, px: f32, py: f32) -> (f32, f32, f32, f32) {
         let w = self.w as f32;
         let h = self.h as f32;
         if px < 0.0 || px >= w || py < 0.0 || py >= h {
@@ -241,8 +241,8 @@ impl Compositor {
         }
     }
 
-    /// 把缓冲写入 DIB 并调用 UpdateLayeredWindow 呈现。
-    pub fn present(&mut self, hwnd: HWND, opacity: f64) {
+    /// 把缓冲写入 DIB，再一次提交位图和窗口位置。
+    pub fn present(&mut self, hwnd: HWND, position: (i32, i32), opacity: f64) -> bool {
         unsafe {
             if !self.bits.is_null() {
                 std::ptr::copy_nonoverlapping(
@@ -251,28 +251,24 @@ impl Compositor {
                     (self.w as usize) * (self.h as usize) * 4,
                 );
             }
-            let screen_dc = GetDC(std::ptr::null_mut());
-            let size = windows_sys::Win32::Foundation::SIZE {
+            let size = SIZE {
                 cx: self.w as i32,
                 cy: self.h as i32,
             };
-            let pt_src = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            let pt_src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
                 SourceConstantAlpha: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            // 先获取窗口当前位置
-            let mut rc: RECT = std::mem::zeroed();
-            GetWindowRect(hwnd, &mut rc);
-            let pt_dst = windows_sys::Win32::Foundation::POINT {
-                x: rc.left,
-                y: rc.top,
+            let pt_dst = POINT {
+                x: position.0,
+                y: position.1,
             };
             let ok = UpdateLayeredWindow(
                 hwnd,
-                screen_dc,
+                std::ptr::null_mut(),
                 &pt_dst,
                 &size,
                 self.mem_dc,
@@ -284,7 +280,7 @@ impl Compositor {
             if ok == 0 {
                 crate::log::log("render: UpdateLayeredWindow failed");
             }
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            ok != 0
         }
     }
 }
