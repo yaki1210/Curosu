@@ -1,9 +1,10 @@
 # Third-party notices
 
-The cursor drag rotation and elastic return in `src/overlay/anim.rs` and
-`src/overlay/mod.rs` are adapted from:
+The cursor drag rotation, elastic return and medal reveal in `src/overlay/`
+are adapted from the following sources.
 
 - osu!lazer `MenuCursorContainer.cs`: https://github.com/ppy/osu/blob/master/osu.Game/Graphics/Cursor/MenuCursorContainer.cs
+- osu!lazer [MedalAnimation](https://github.com/ppy/osu/blob/master/osu.Game/Overlays/MedalAnimation.cs) and [DrawableMedal](https://github.com/ppy/osu/blob/master/osu.Game/Overlays/MedalSplash/DrawableMedal.cs)
 - osu-framework `DefaultEasingFunction.cs`: https://github.com/ppy/osu-framework/blob/master/osu.Framework/Graphics/Transforms/DefaultEasingFunction.cs
 - osu-framework `Interpolation.cs`: https://github.com/ppy/osu-framework/blob/master/osu.Framework/Utils/Interpolation.cs
 
@@ -31,9 +32,17 @@ SOFTWARE.
 
 ## Achievement artwork
 
-The Hamster Wheel badge in `assets/hamster-wheel.png` is the original
-[osu! Hamster Wheel 2× medal artwork](https://assets.ppy.sh/medals/web/all-secret-hamsterwheel@2x.png)
-from ppy.
+Curosu embeds the following original osu! 2× medal artwork from ppy unchanged.
+
+- [Hamster Wheel](https://assets.ppy.sh/medals/web/all-secret-hamsterwheel@2x.png) in `assets/hamster-wheel.png`
+- [Cyclone](https://assets.ppy.sh/medals/web/osu-skill-cyclone@2x.png) in `assets/cyclone.png`
+- [Courier Catapult](https://assets.ppy.sh/medals/web/all-secret-couriercatapult@2x.png) in `assets/courier-catapult.png`
+
+The artwork for Are You Afraid Of The Dark? in `assets/medals/flashlight.png`
+adapts ppy's [Flashlight 2× medal](https://assets.ppy.sh/medals/web/all-intro-flashlight@2x.png).
+The Curosu pointer replaces the hit circle in front of the flashlight.
+
+Unlocks are local to Curosu. These adaptations do not award medals on osu! profiles.
 
 ## Achievement sound
 
@@ -41,3 +50,13 @@ from ppy.
 decoded from MP3 to PCM WAV. The sound is distributed under
 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). See the
 [upstream licence and disclaimers](https://github.com/ppy/osu-resources/blob/master/LICENCE.md).
+
+## Settings sidebar icons
+
+The six PNGs in `assets/settings/` come from ppy Pty Ltd's
+[osu! icon collection](https://github.com/ppy/osu-resources/tree/master/osu.Game.Resources/Textures/Icons).
+They are [`Editor/select.png`](https://github.com/ppy/osu-resources/blob/master/osu.Game.Resources/Textures/Icons/Editor/select.png),
+`audio.png`, `settings.png`, `crown.png`, `user-interface.png` and `graphics.png`.
+Curosu stores the original PNGs unchanged and scales and tints them at runtime.
+The icons are distributed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+See the [upstream licence and disclaimers](https://github.com/ppy/osu-resources/blob/master/LICENCE.md).

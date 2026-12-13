@@ -5,13 +5,16 @@ mod achievement;
 mod achievement_popup;
 pub mod anim;
 pub mod hook;
+mod locator;
 pub mod render;
+mod surface;
 
 use crate::audio::TapPlayer;
 use crate::log::log;
-use crate::settings::{AnimationStyle, Settings};
+use crate::settings::{AnimationStyle, AppCursorRule, Settings};
 use crate::system_cursor;
-use achievement::HundredTurns;
+use achievement::Achievements;
+pub(crate) use achievement::{Medal, Medals};
 use anim::{CursorAnim, CursorGeometry};
 use render::{decode_png, Compositor, CursorTextures};
 use std::sync::{Arc, Mutex};
@@ -40,8 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CURSORINFO, GA_ROOT,
     GWL_STYLE, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_APP, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WM_APP, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -54,10 +57,15 @@ pub const MSG_TOGGLE_CURSOR: u32 = WM_APP + 1;
 pub const MSG_OPEN_SETTINGS: u32 = WM_APP + 2;
 pub const MSG_EXIT: u32 = WM_APP + 3;
 pub const MSG_SETTINGS_CHANGED: u32 = WM_APP + 4;
+pub const MSG_REPLAY_MEDAL: u32 = WM_APP + 5;
+pub const MSG_FLING_MEDAL: u32 = WM_APP + 6;
+pub const MSG_WYSI: u32 = WM_APP + 7;
+pub const MSG_SHELF_AWARD: u32 = WM_APP + 9;
 
 const FRAME_MS: u32 = 8;
+const USAGE_TIMER: usize = 2;
 const INPUT_DESKTOP_CHECK_INTERVAL_S: f64 = 0.25;
-const FULLSCREEN_CHECK_INTERVAL_S: f64 = 0.25;
+const FOREGROUND_CHECK_INTERVAL_S: f64 = 0.25;
 const CURSOR_CHECK_INTERVAL_S: f64 = 0.10;
 const TASKBAR_PREVIEW_TRANSITION_S: f64 = 1.0;
 
@@ -69,7 +77,10 @@ struct Overlay {
     cursor_opacity: f64,
     animation_style: AnimationStyle,
     anim: CursorAnim,
-    hundred_turns: HundredTurns,
+    shake_to_locate: bool,
+    locator: locator::Locator,
+    foreground_fullscreen: bool,
+    achievements: Achievements,
     settings: Arc<Mutex<Settings>>,
     tap: TapPlayer,
     hover: TapPlayer,
@@ -77,11 +88,11 @@ struct Overlay {
     cursor_enabled: bool,
     session_ending: bool,
     suspended_for_secure_desktop: bool,
-    suspended_for_fullscreen: bool,
+    suspended_for_foreground: bool,
     suspended_for_taskbar_preview: bool,
     recent_taskbar_hover: Option<(u32, f64)>,
     last_input_desktop_check_s: f64,
-    last_fullscreen_check_s: f64,
+    last_foreground_check_s: f64,
     last_cursor_check_s: f64,
     force_topmost: bool,
     dpi_scale: f64,
@@ -112,6 +123,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_CREATE => {
                 return 0;
             }
+            WM_TIMER if wparam == USAGE_TIMER => {
+                crate::usage::save();
+                return 0;
+            }
             WM_TIMER => {
                 if let Some(o) = overlay_ptr() {
                     (*o).frame();
@@ -131,6 +146,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     (*o).force_topmost = true;
                 }
                 return 0;
+            }
+            WM_DISPLAYCHANGE => {
+                if let Some(o) = overlay_ptr() {
+                    (*o).locator.reset();
+                    (*o).dpi_monitor = std::ptr::null_mut();
+                    (*o).frame_ready = false;
+                }
             }
             WM_TRAY => {
                 if let Some(o) = overlay_ptr() {
@@ -162,6 +184,28 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 }
                 return 0;
             }
+            MSG_WYSI => {
+                if let Some(o) = overlay_ptr() {
+                    hook::poll_position();
+                    (*o).achievements.unlock(Medal::Wysi, Some(hook::cursor_pos()));
+                }
+                return 0;
+            }
+            MSG_REPLAY_MEDAL | MSG_FLING_MEDAL | MSG_SHELF_AWARD => {
+                if let Some(o) = overlay_ptr() {
+                    hook::poll_position();
+                    if msg == MSG_SHELF_AWARD {
+                        (*o).achievements.shelf_award(wparam, hook::cursor_pos());
+                    } else {
+                        (*o).achievements.interact(
+                            wparam,
+                            msg == MSG_FLING_MEDAL,
+                            hook::cursor_pos(),
+                        );
+                    }
+                }
+                return 0;
+            }
             WM_DESTROY => {
                 system_cursor::restore_force();
                 PostQuitMessage(0);
@@ -171,6 +215,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 // 关机/注销确认框可能在本进程仍存活时出现；必须立刻还原系统光标。
                 if let Some(o) = overlay_ptr() {
                     (*o).session_ending = true;
+                    (*o).pause_gestures();
                     ShowWindow((*o).hwnd, SW_HIDE);
                 }
                 system_cursor::restore_force();
@@ -179,22 +224,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_ENDSESSION => {
                 if wparam != 0 {
                     system_cursor::restore_force();
+                    crate::usage::save();
                     PostQuitMessage(0);
                 } else if let Some(o) = overlay_ptr() {
-                    // 用户取消了关机/注销：若覆盖层本应继续工作，重新隐藏系统光标。
+                    // 取消关机后，前台应用可能已变化。
                     (*o).session_ending = false;
                     if (*o).cursor_enabled
                         && !(*o).suspended_for_secure_desktop
-                        && !(*o).suspended_for_fullscreen
                         && !(*o).suspended_for_taskbar_preview
                     {
-                        if system_cursor::install() {
-                            (*o).force_topmost = true;
-                            (*o).frame_ready = false;
-                            ShowWindow((*o).hwnd, SW_SHOWNOACTIVATE);
-                        } else {
-                            (*o).cursor_enabled = false;
-                        }
+                        (*o).update_foreground_state(now_seconds(), true);
                     }
                 }
                 return 0;
@@ -242,9 +281,15 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         };
         RegisterClassW(&wc);
 
-        let (geom, cursor_opacity, animation_style) = {
+        let (geom, cursor_opacity, animation_style, shake_to_locate, locator_effect) = {
             let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-            (anim::geometry_for_width(s.cursor_width), s.cursor_opacity, s.animation_style)
+            (
+                anim::geometry_for_width(s.cursor_width),
+                s.cursor_opacity,
+                s.animation_style,
+                s.shake_to_locate,
+                s.locator_effect,
+            )
         };
         let win_w = geom.window_size.ceil() as i32;
         let win_h = geom.window_size.ceil() as i32;
@@ -285,18 +330,21 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             cursor_opacity,
             animation_style,
             anim: CursorAnim::default(),
-            hundred_turns: HundredTurns::load(),
+            shake_to_locate,
+            locator: locator::Locator::new(locator_effect),
+            foreground_fullscreen: false,
+            achievements: Achievements::load(),
             settings,
             tap,
             hover,
             cursor_enabled: false,
             session_ending: false,
             suspended_for_secure_desktop: false,
-            suspended_for_fullscreen: false,
+            suspended_for_foreground: false,
             suspended_for_taskbar_preview: false,
             recent_taskbar_hover: None,
             last_input_desktop_check_s: f64::NEG_INFINITY,
-            last_fullscreen_check_s: f64::NEG_INFINITY,
+            last_foreground_check_s: f64::NEG_INFINITY,
             last_cursor_check_s: f64::NEG_INFINITY,
             force_topmost: true,
             dpi_scale: 1.0,
@@ -326,16 +374,10 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         // 托盘图标
         crate::tray::add(hwnd);
 
-        // 安装系统光标替换 + 鼠标钩子（钩子失败时帧循环自动回退轮询）
-        overlay.cursor_enabled = system_cursor::install();
-        if overlay.cursor_enabled {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            overlay.mouse_hook_active = hook::install();
-            hook::init_position();
-            overlay.hook_events = hook::event_count();
-            overlay.hook_alive_s = now_seconds();
-        }
+        // 启动和从托盘重新启用都先检查前台应用。
+        overlay.toggle_enabled(true);
         SetTimer(hwnd, 1, FRAME_MS, None);
+        SetTimer(hwnd, USAGE_TIMER, 60_000, None);
         overlay.force_topmost = true;
 
         // 首次启动自动打开设置
@@ -351,10 +393,13 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 
         // 清理
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, USAGE_TIMER);
         timeEndPeriod(1);
         crate::settings_ui::quit(); // 通知设置线程退出
         hook::uninstall();
         system_cursor::restore_force();
+        overlay.pause_gestures();
+        overlay.achievements.check_runtime(crate::usage::total(), None);
         crate::tray::remove(hwnd);
         *OVERLAY.lock().unwrap_or_else(|e| e.into_inner()) = None;
         drop(overlay);
@@ -362,26 +407,37 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 }
 
 impl Overlay {
+    fn pause_gestures(&mut self) {
+        hook::clear_taps();
+        self.achievements.cancel_tracking();
+        self.locator.reset();
+    }
+
     fn frame(&mut self) {
+        // 时长只取决于进程运行时间。光标暂停或游戏全屏期间也及时记账，避免切回后补播。
+        let notify = self.cursor_enabled && !self.session_ending && !self.foreground_fullscreen
+            && !self.suspended_for_secure_desktop && !self.suspended_for_foreground
+            && !self.suspended_for_taskbar_preview;
+        self.achievements.check_runtime(crate::usage::total(), notify.then(hook::cursor_pos));
         if !self.cursor_enabled || self.session_ending {
             return;
         }
         let now = now_seconds();
         self.update_secure_desktop_state(now);
         if !self.cursor_enabled || self.suspended_for_secure_desktop {
-            self.hundred_turns.cancel_tracking();
+            self.pause_gestures();
             return;
         }
-        self.update_fullscreen_state(now);
-        if !self.cursor_enabled || self.suspended_for_fullscreen {
-            self.hundred_turns.cancel_tracking();
+        self.update_foreground_state(now, false);
+        if !self.cursor_enabled || self.suspended_for_foreground {
+            self.pause_gestures();
             return;
         }
         // 即使钩子失效或覆盖层暂停，也要用当前位置判断是否离开预览。
         hook::poll_position();
         self.update_taskbar_preview_state(now);
         if !self.cursor_enabled || self.suspended_for_taskbar_preview {
-            self.hundred_turns.cancel_tracking();
+            self.pause_gestures();
             return;
         }
         // 外部还原光标方案未必会广播消息。仅在动画覆盖层工作时检查。
@@ -395,11 +451,6 @@ impl Overlay {
             dt = 1.0 / 60.0;
         }
         unsafe {
-            let foreground = GetForegroundWindow();
-            if foreground != self.last_foreground {
-                self.last_foreground = foreground;
-                self.force_topmost = true;
-            }
             // 开始菜单、任务栏预览和部分全屏窗口会重新整理 Z 序。
             // 定期补一次 TOPMOST，解决光标停住时自绘层被遮住的问题。
             if now - self.last_z_order_refresh_s >= 0.20 || IsWindowVisible(self.hwnd) == 0 {
@@ -424,10 +475,25 @@ impl Overlay {
             self.down_start.0 += dx * amount;
             self.down_start.1 += dy * amount;
         }
-        self.render_frame(self.anim.visual_changed_from(&previous_anim), now);
-        if self.hundred_turns.finish_return(self.anim.is_idle()) {
-            achievement::present((cx, cy));
-        }
+        let locating = self.locator.update(
+            self.shake_to_locate && !self.foreground_fullscreen && !self.anim.mouse_down,
+            (cx, cy),
+            self.dpi_scale,
+            now,
+        );
+        self.locator.present(
+            self.hwnd,
+            (cx, cy),
+            self.geom.cursor_height,
+            self.dpi_scale,
+            now,
+        );
+        self.render_frame(locating || self.anim.visual_changed_from(&previous_anim), now);
+        // 定位效果结束后再展示奖章，避免遮住用户正在寻找的光标。
+        let visible = self.locator.is_showing();
+        let rapid_shake = visible && self.locator.rapid_shake_completed();
+        self.achievements.motion((cx, cy), self.dpi_scale, now, rapid_shake);
+        self.achievements.finish_return(self.anim.is_idle() && !visible, (cx, cy));
     }
 
     /// UAC 默认切换到 Winlogon 安全桌面；普通进程不能访问该桌面，覆盖层也
@@ -451,7 +517,7 @@ impl Overlay {
         if !input_desktop_available && !self.suspended_for_secure_desktop {
             log("secure desktop entered; switching to static fallback cursor");
             self.suspended_for_secure_desktop = true;
-            self.suspended_for_fullscreen = false;
+            self.suspended_for_foreground = false;
             self.suspended_for_taskbar_preview = false;
             self.recent_taskbar_hover = None;
             system_cursor::restore();
@@ -460,60 +526,53 @@ impl Overlay {
             }
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         } else if input_desktop_available && self.suspended_for_secure_desktop {
-            log("secure desktop left; restoring cursor overlay");
+            log("secure desktop left; checking foreground application");
             self.suspended_for_secure_desktop = false;
-            // 移除仅在 UAC 期间使用的静态 .cur，再恢复原有动画覆盖层。
             system_cursor::restore();
-            if system_cursor::install() {
-                hook::init_position();
-                self.force_topmost = true;
-                self.frame_ready = false;
-                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
-            } else {
-                // 如果恢复失败，保持普通系统光标，避免再次出现无鼠标的状态。
-                self.cursor_enabled = false;
-            }
+            self.update_foreground_state(now, true);
         }
     }
 
-    /// 真正独占全屏可绕过 DWM 合成，桌面覆盖层不保证能显示。检测到前台窗口覆盖
-    /// 整个显示器时，停止覆盖层并还原用户原来的鼠标方案；退出全屏后恢复动画。
-    fn update_fullscreen_state(&mut self, now: f64) {
-        if now - self.last_fullscreen_check_s < FULLSCREEN_CHECK_INTERVAL_S {
+    /// 切换应用时立即检查，同一窗口内的全屏切换保留定时检测。
+    /// 启动、重新启用或换回普通桌面时，系统光标已还原，需要重新应用当前规则。
+    fn update_foreground_state(&mut self, now: f64, reapply: bool) {
+        let foreground = unsafe { GetForegroundWindow() };
+        if !foreground.is_null() && foreground != self.last_foreground {
+            self.force_topmost = true;
+        } else if !reapply && now - self.last_foreground_check_s < FOREGROUND_CHECK_INTERVAL_S {
             return;
         }
-        self.last_fullscreen_check_s = now;
+        self.last_foreground = foreground;
+        self.last_foreground_check_s = now;
 
-        let (fullscreen_exclusions, fullscreen_exclusion_executables) = {
-            let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                settings.fullscreen_overlay_exclusions.clone(),
-                settings.fullscreen_overlay_exclusion_executables.clone(),
-            )
-        };
-        let fullscreen = unsafe {
-            foreground_window_covers_monitor(
-                &fullscreen_exclusions,
-                &fullscreen_exclusion_executables,
-            )
-        };
-        if fullscreen && !self.suspended_for_fullscreen {
-            log("fullscreen foreground entered; restoring user's system cursor");
-            self.suspended_for_fullscreen = true;
+        let (suspend, fullscreen) = unsafe { foreground_policy(foreground, &self.settings) };
+        if self.foreground_fullscreen != fullscreen {
+            self.pause_gestures();
+            self.foreground_fullscreen = fullscreen;
+        }
+        if !reapply && suspend == self.suspended_for_foreground {
+            return;
+        }
+        self.suspended_for_foreground = suspend;
+        if suspend {
+            log("foreground application: restoring native cursor");
             self.suspended_for_taskbar_preview = false;
             self.recent_taskbar_hover = None;
-            system_cursor::restore();
+            self.anim = CursorAnim::default();
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        } else if !fullscreen && self.suspended_for_fullscreen {
-            log("fullscreen foreground left; restoring cursor overlay");
-            self.suspended_for_fullscreen = false;
+            system_cursor::restore();
+        } else {
+            log("foreground application: restoring cursor overlay");
+            // 暂停期间鼠标钩子仍在工作，不能在切回桌面时重放游戏中的点击。
+            hook::take_press();
+            hook::clear_taps();
             if system_cursor::install() {
                 hook::init_position();
                 self.force_topmost = true;
                 self.frame_ready = false;
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             } else {
-                self.cursor_enabled = false;
+                self.toggle_enabled(false);
             }
         }
     }
@@ -588,6 +647,7 @@ impl Overlay {
                 MONITOR_DEFAULTTONEAREST,
             );
             if !mon.is_null() && mon != self.dpi_monitor {
+                self.locator.reset();
                 let mut dx: u32 = 96;
                 let mut dy: u32 = 96;
                 if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 {
@@ -626,6 +686,9 @@ impl Overlay {
     }
 
     fn update_mouse_state(&mut self) {
+        for time_ms in hook::take_taps() {
+            self.achievements.tap(time_ms);
+        }
         // 钩子只提供快速点击及按下坐标；真实按键状态始终参与校正，
         // 避免丢失 MouseUp / 钩子静默失效 / 暂停恢复后永久保持按下。
         let press_event = hook::take_press();
@@ -639,7 +702,7 @@ impl Overlay {
             };
             self.begin_press(position);
         }
-        self.hundred_turns.sample(hook::cursor_pos());
+        self.achievements.sample(hook::cursor_pos(), self.dpi_scale);
         if end {
             self.end_press();
         }
@@ -661,8 +724,8 @@ impl Overlay {
         if self.anim.mouse_down && self.anim.drag_active {
             return;
         }
-        if !self.anim.mouse_down && self.animation_style == AnimationStyle::Lazer {
-            self.hundred_turns.begin(position, self.dpi_scale);
+        if !self.anim.mouse_down {
+            self.achievements.begin(position, self.dpi_scale);
         }
         self.anim.begin_press(self.animation_style);
         let (cx, cy) = position;
@@ -672,7 +735,7 @@ impl Overlay {
     }
 
     fn end_press(&mut self) {
-        self.hundred_turns.release();
+        self.achievements.release(self.anim.style());
         self.anim.end_press();
         self.play_tap(0.8);
         self.force_topmost = true;
@@ -871,7 +934,8 @@ impl Overlay {
     }
 
     fn render_frame(&mut self, visual_changed: bool, now: f64) {
-        let ps = self.geom.window_size * self.dpi_scale;
+        let geom = self.locator.geometry(self.geom);
+        let ps = geom.window_size * self.dpi_scale;
         let win_w = ps.ceil() as u32;
         let win_h = ps.ceil() as u32;
         let mut redraw = visual_changed;
@@ -882,14 +946,14 @@ impl Overlay {
             }
         }
         let pgeom = CursorGeometry {
-            cursor_width: self.geom.cursor_width * self.dpi_scale,
-            cursor_height: self.geom.cursor_height * self.dpi_scale,
+            cursor_width: geom.cursor_width * self.dpi_scale,
+            cursor_height: geom.cursor_height * self.dpi_scale,
             window_size: ps,
-            window_margin: self.geom.window_margin * self.dpi_scale,
+            window_margin: geom.window_margin * self.dpi_scale,
         };
         let (cx, cy) = hook::cursor_pos();
-        let x = cx - (self.geom.window_margin * self.dpi_scale).round() as i32;
-        let y = cy - (self.geom.window_margin * self.dpi_scale).round() as i32;
+        let x = cx - pgeom.window_margin.round() as i32;
+        let y = cy - pgeom.window_margin.round() as i32;
         let cur = (x, y, win_w as i32, win_h as i32);
         if self.force_topmost || cur != self.last_window {
             unsafe {
@@ -927,8 +991,8 @@ impl Overlay {
         }
         self.cursor_enabled = enabled;
         if enabled {
-            if !system_cursor::install() {
-                self.cursor_enabled = false;
+            self.update_foreground_state(now_seconds(), true);
+            if !self.cursor_enabled {
                 return;
             }
             self.mouse_hook_active = hook::install();
@@ -936,13 +1000,10 @@ impl Overlay {
             self.hook_events = hook::event_count();
             self.hook_alive_s = now_seconds();
             self.health_pos = hook::cursor_pos();
-            self.force_topmost = true;
-            self.frame_ready = false;
-            unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         } else {
-            self.hundred_turns.cancel_tracking();
+            self.pause_gestures();
             self.suspended_for_secure_desktop = false;
-            self.suspended_for_fullscreen = false;
+            self.suspended_for_foreground = false;
             self.suspended_for_taskbar_preview = false;
             self.recent_taskbar_hover = None;
             hook::uninstall();
@@ -959,6 +1020,7 @@ impl Overlay {
     }
 
     fn reapply_settings(&mut self) {
+        self.last_foreground_check_s = f64::NEG_INFINITY;
         let s = {
             let g = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             g.clone()
@@ -969,6 +1031,11 @@ impl Overlay {
         self.hover.set_volume(s.hover_sound_volume);
         crate::autostart::apply(s.auto_start);
         self.animation_style = s.animation_style;
+        if self.shake_to_locate != s.shake_to_locate || self.locator.effect() != s.locator_effect {
+            self.locator = locator::Locator::new(s.locator_effect);
+            self.frame_ready = false;
+        }
+        self.shake_to_locate = s.shake_to_locate;
         if (self.cursor_opacity - s.cursor_opacity).abs() > 0.001 {
             self.cursor_opacity = s.cursor_opacity;
             self.frame_ready = false;
@@ -976,6 +1043,7 @@ impl Overlay {
         // 光标尺寸变更
         let g = anim::geometry_for_width(s.cursor_width);
         if (g.cursor_width - self.geom.cursor_width).abs() > 0.001 {
+            self.locator.reset();
             self.geom = g;
             self.force_topmost = true;
         }
@@ -1005,26 +1073,57 @@ fn rand_f() -> f64 {
     frac.abs()
 }
 
-/// 返回前台窗口是否需要全屏降级。浏览器全屏视频仍由 DWM/浏览器窗口承载，
-/// 因而保留动画覆盖层；其余覆盖显示器的程序（例如游戏）则恢复系统鼠标。
-unsafe fn foreground_window_covers_monitor(
-    fullscreen_exclusions: &str,
-    fullscreen_exclusion_executables: &[String],
+/// 先读取窗口信息，再短暂锁定设置，避免持锁时向其他窗口发送消息。
+/// 返回是否暂停覆盖层、是否为全屏应用。例外规则只改变前者。
+unsafe fn foreground_policy(hwnd: HWND, settings: &Mutex<Settings>) -> (bool, bool) {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        return (false, false);
+    }
+    let class_name = window_class_name(hwnd).unwrap_or_default();
+    let executable = window_executable_name(hwnd).unwrap_or_default();
+    let fullscreen = window_covers_monitor(hwnd);
+    let title = if fullscreen {
+        window_title(hwnd)
+    } else {
+        String::new()
+    };
+    let settings = settings.lock().unwrap_or_else(|e| e.into_inner());
+    let suspend = should_suspend_overlay(&settings, &executable, &class_name, &title, fullscreen);
+    (suspend, fullscreen && !is_shell_surface(&class_name, &executable))
+}
+
+fn is_shell_surface(class_name: &str, executable: &str) -> bool {
+    matches!(class_name, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        || is_shell_menu_window(class_name, executable)
+}
+
+fn should_suspend_overlay(
+    settings: &Settings,
+    executable: &str,
+    class_name: &str,
+    title: &str,
+    fullscreen: bool,
 ) -> bool {
-    let hwnd = GetForegroundWindow();
-    if hwnd.is_null()
-        || IsWindowVisible(hwnd) == 0
-        || is_desktop_shell_window(hwnd)
-        || is_windows_screen_capture_overlay(hwnd)
-        || is_browser_window(hwnd)
-        || matches_fullscreen_exclusion(
-            hwnd,
-            fullscreen_exclusions,
-            fullscreen_exclusion_executables,
-        )
-    {
+    // Explorer 桌面及开始菜单不属于用户选择的应用窗口。
+    if is_shell_surface(class_name, executable) {
         return false;
     }
+    // 显式规则优先于浏览器、截图工具和旧版全屏例外。
+    if let Some(rule) = settings.app_rule(executable) {
+        return rule == AppCursorRule::AlwaysHide;
+    }
+    fullscreen
+        && !matches!(class_name, "Chrome_WidgetWin_1" | "MozillaWindowClass")
+        && !matches!(executable, "ScreenClippingHost.exe" | "SnippingTool.exe")
+        && !matches_fullscreen_exclusion(
+            &settings.fullscreen_overlay_exclusions,
+            executable,
+            class_name,
+            title,
+        )
+}
+
+unsafe fn window_covers_monitor(hwnd: HWND) -> bool {
     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if monitor.is_null() {
         return false;
@@ -1047,55 +1146,14 @@ unsafe fn foreground_window_covers_monitor(
         && window_rect.bottom >= monitor_rect.bottom - EDGE_TOLERANCE
 }
 
-/// 点击桌面后 Explorer 的 Progman / WorkerW 可能成为前台窗口，且其矩形覆盖
-/// 整个显示器。它们不是独占全屏程序，必须在全屏降级检测中排除。
-unsafe fn is_desktop_shell_window(hwnd: HWND) -> bool {
-    matches!(
-        window_class_name(hwnd).as_deref(),
-        Some("Progman") | Some("WorkerW")
-    ) || is_shell_menu_window(hwnd)
-}
-
-/// Win+Shift+S 的全屏选区由系统截图宿主显示。它不是游戏全屏，因此保持
-/// Curosu 的动画覆盖层，而不是回退到系统鼠标。
-unsafe fn is_windows_screen_capture_overlay(hwnd: HWND) -> bool {
-    matches!(
-        window_executable_name(hwnd).as_deref(),
-        Some("ScreenClippingHost.exe") | Some("SnippingTool.exe")
-    )
-}
-
-/// Chromium 系浏览器共用 Chrome_WidgetWin_1；Firefox 使用 MozillaWindowClass。
-/// 这些窗口的视频全屏无需禁用 Curosu 动画覆盖层。
-unsafe fn is_browser_window(hwnd: HWND) -> bool {
-    matches!(
-        window_class_name(hwnd).as_deref(),
-        Some("Chrome_WidgetWin_1") | Some("MozillaWindowClass")
-    )
-}
-
-/// 用户可在设置中按程序名、窗口类名或标题关键字排除全屏降级。空行与未知格式
-/// 被忽略，规则比较不区分 ASCII 大小写。
-unsafe fn matches_fullscreen_exclusion(
-    hwnd: HWND,
+/// 兼容旧配置中按程序名、窗口类名或标题关键字设置的全屏例外。
+fn matches_fullscreen_exclusion(
     rules: &str,
-    executables: &[String],
+    executable: &str,
+    class_name: &str,
+    title: &str,
 ) -> bool {
-    let class_name = window_class_name(hwnd).unwrap_or_default();
-    let title = window_title(hwnd);
-    let executable = window_executable_name(hwnd).unwrap_or_default();
-
-    if executables
-        .iter()
-        .any(|entry| executable.eq_ignore_ascii_case(entry.trim()))
-    {
-        return true;
-    }
-    if rules.trim().is_empty() {
-        return false;
-    }
-
-    rules.lines().map(str::trim).filter(|rule| !rule.is_empty()).any(|rule| {
+    rules.lines().map(str::trim).any(|rule| {
         if let Some(value) = rule.strip_prefix("exe:") {
             executable.eq_ignore_ascii_case(value.trim())
         } else if let Some(value) = rule.strip_prefix("class:") {
@@ -1123,7 +1181,7 @@ unsafe fn window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&title[..len.max(0) as usize])
 }
 
-unsafe fn window_executable_name(hwnd: HWND) -> Option<String> {
+pub(crate) unsafe fn window_executable_name(hwnd: HWND) -> Option<String> {
     let mut process_id = 0;
     GetWindowThreadProcessId(hwnd, &mut process_id);
     if process_id == 0 {
@@ -1136,7 +1194,8 @@ unsafe fn window_executable_name(hwnd: HWND) -> Option<String> {
 
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
-    let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
+    let queried =
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
     CloseHandle(process);
     if queried == 0 || len == 0 {
         return None;
@@ -1148,12 +1207,13 @@ unsafe fn window_executable_name(hwnd: HWND) -> Option<String> {
 
 /// Windows 10/11 的开始菜单和搜索独立于 Explorer 运行。
 /// 同时校验进程和窗口类，避免把系统菜单误判成全屏应用并隐藏动画光标。
-unsafe fn is_shell_menu_window(hwnd: HWND) -> bool {
-    let Some(class_name) = window_class_name(hwnd) else { return false; };
-    if !matches!(class_name.as_str(), "Windows.UI.Core.CoreWindow" | "Windows.UI.Composition.DesktopWindowContentBridge" | "XamlExplorerHostIslandWindow") {
-        return false;
-    }
-    window_executable_name(hwnd).as_deref().is_some_and(is_shell_menu_executable)
+fn is_shell_menu_window(class_name: &str, executable: &str) -> bool {
+    matches!(
+        class_name,
+        "Windows.UI.Core.CoreWindow"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "XamlExplorerHostIslandWindow"
+    ) && is_shell_menu_executable(executable)
 }
 
 fn is_shell_menu_executable(executable: &str) -> bool {
@@ -1178,6 +1238,147 @@ fn any_mouse_button_pressed() -> bool {
     [0x01, 0x02, 0x04, 0x05, 0x06]
         .into_iter()
         .any(|key| unsafe { GetAsyncKeyState(key) as u16 & 0x8000 != 0 })
+}
+
+#[cfg(test)]
+mod foreground_rule_tests {
+    use super::{should_suspend_overlay, AppCursorRule, Settings};
+
+    #[test]
+    fn keeping_the_cursor_visible_does_not_disable_fullscreen_quiet_mode() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetSystemMetrics, SetLayeredWindowAttributes,
+            SetWindowPos, HWND_BOTTOM, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+            SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT, WS_POPUP,
+        };
+        let settings = std::sync::Mutex::new(Settings::default());
+        let image = std::env::current_exe().unwrap();
+        let exe = image.file_name().unwrap().to_str().unwrap();
+        // 透明、穿透、置底且不激活，只测试窗口几何和例外规则，不接管前台。
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                windows_sys::w!("STATIC"), std::ptr::null(), WS_POPUP,
+                0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(),
+                std::ptr::null_mut(), std::ptr::null(),
+            );
+            assert!(!window.is_null());
+            assert_ne!(SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA), 0);
+            assert_ne!(SetWindowPos(
+                window, HWND_BOTTOM, 0, 0, GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN), SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ), 0);
+            let normal = super::foreground_policy(window, &settings);
+            settings.lock().unwrap().set_app_rule(exe, Some(AppCursorRule::ShowInFullscreen));
+            let exception = super::foreground_policy(window, &settings);
+            DestroyWindow(window);
+            assert_eq!(normal, (true, true));
+            assert_eq!(exception, (false, true));
+        }
+    }
+
+    #[test]
+    fn windowed_process_is_matched_by_image_name_and_can_be_removed_live() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        let settings = std::sync::Mutex::new(Settings::default());
+        let image = std::env::current_exe().unwrap();
+        let exe = image.file_name().unwrap().to_str().unwrap();
+        // 测试窗口不抢焦点、不出现在任务栏，也不安装系统光标。
+        unsafe {
+            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!window.is_null());
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            let check = || super::foreground_policy(window, &settings).0;
+            let before = check();
+            settings
+                .lock()
+                .unwrap()
+                .set_app_rule(exe, Some(AppCursorRule::AlwaysHide));
+            let hidden = check();
+            settings.lock().unwrap().set_app_rule(exe, None);
+            let after = check();
+            DestroyWindow(window);
+            assert_eq!((before, hidden, after), (false, true, false));
+        }
+    }
+
+    #[test]
+    fn a_windowed_game_yields_the_cursor_only_while_in_front() {
+        let mut s = Settings::default();
+        s.set_app_rule("Heroes3.exe", Some(AppCursorRule::AlwaysHide));
+        let suspend = |exe, full| should_suspend_overlay(&s, exe, "GameWindow", "", full);
+        assert!(!suspend("editor.exe", false));
+        assert!(suspend("HEROES3.EXE", false));
+        assert!(suspend("Heroes3.exe", true));
+        assert!(!suspend("editor.exe", false));
+        assert!(!suspend("OtherHeroes3.exe", false));
+        assert!(!suspend("", false));
+        s.set_app_rule("Heroes3.exe", None);
+        assert!(!should_suspend_overlay(&s, "Heroes3.exe", "", "", false));
+        assert!(should_suspend_overlay(&s, "Heroes3.exe", "", "", true));
+    }
+
+    #[test]
+    fn explicit_hide_overrides_legacy_and_browser_exceptions() {
+        let mut s = Settings {
+            fullscreen_overlay_exclusions: "exe:game.exe\nclass:Player\ntitle:Slides".into(),
+            ..Settings::default()
+        };
+        s.set_app_rule("vlc.exe", Some(AppCursorRule::ShowInFullscreen));
+        assert!(!should_suspend_overlay(&s, "vlc.exe", "", "", true));
+        assert!(!should_suspend_overlay(&s, "game.exe", "", "", true));
+        assert!(!should_suspend_overlay(&s, "app.exe", "PLAYER", "", true));
+        assert!(!should_suspend_overlay(
+            &s,
+            "app.exe",
+            "",
+            "My slides",
+            true
+        ));
+        assert!(!should_suspend_overlay(
+            &s,
+            "app.exe",
+            "Chrome_WidgetWin_1",
+            "",
+            true
+        ));
+        s.set_app_rule("game.exe", Some(AppCursorRule::AlwaysHide));
+        for full in [false, true] {
+            assert!(should_suspend_overlay(
+                &s,
+                "game.exe",
+                "Chrome_WidgetWin_1",
+                "",
+                full
+            ));
+        }
+        s.set_app_rule("explorer.exe", Some(AppCursorRule::AlwaysHide));
+        assert!(!should_suspend_overlay(
+            &s,
+            "explorer.exe",
+            "Progman",
+            "",
+            true
+        ));
+    }
 }
 
 #[cfg(test)]

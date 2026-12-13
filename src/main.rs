@@ -12,6 +12,7 @@ mod settings;
 mod settings_ui;
 mod system_cursor;
 mod tray;
+mod usage;
 
 use audio::TapPlayer;
 use settings::Settings;
@@ -37,6 +38,7 @@ fn main() {
         }
     }
 
+    usage::start();
     let settings = Arc::new(Mutex::new(Settings::load()));
 
     // 启动时同步一次 Run 键：既确保当前设置生效，也迁移旧版本写入的未加引号路径。
@@ -58,4 +60,5 @@ fn main() {
     }
 
     overlay::run(settings, tap, hover);
+    usage::save();
 }

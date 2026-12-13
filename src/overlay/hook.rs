@@ -3,6 +3,7 @@
 //! 钩子必须安装在带消息循环的线程上。
 
 use crate::log::log;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::LPARAM;
@@ -25,6 +26,31 @@ pub static EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 static mut HOOK: *mut c_void = std::ptr::null_mut();
 
+// WH_MOUSE_LL 回调与覆盖层消息循环在同一线程。只保留一组节拍所需的按下时间，
+// 避免低帧率时 PRESS_PENDING 将同一帧里的多次按下合并成一次。
+thread_local! {
+    static TAPS: Cell<([u32; 16], usize)> = const { Cell::new(([0; 16], 0)) };
+}
+
+fn record_tap(time_ms: u32) {
+    let (mut times, mut len) = TAPS.get();
+    if len == times.len() {
+        times.rotate_left(1);
+        len -= 1;
+    }
+    times[len] = time_ms;
+    TAPS.set((times, len + 1));
+}
+
+pub(super) fn take_taps() -> impl Iterator<Item = u32> {
+    let (times, len) = TAPS.take();
+    times.into_iter().take(len)
+}
+
+pub(super) fn clear_taps() {
+    TAPS.take();
+}
+
 unsafe extern "system" fn low_level_mouse_proc(_ncode: i32, wparam: usize, lparam: LPARAM) -> isize {
     if _ncode >= 0 {
         let data = lparam as *const MSLLHOOKSTRUCT;
@@ -34,6 +60,11 @@ unsafe extern "system" fn low_level_mouse_proc(_ncode: i32, wparam: usize, lpara
         EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
         match wparam as u32 {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                // 弹窗只旁听按下事件，不消费光标边沿、节拍或发往前台程序的点击。
+                super::achievement_popup::on_mouse_down();
+                if matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+                    record_tap((*data).time);
+                }
                 PRESS_X.store(pt.x, Ordering::Relaxed);
                 PRESS_Y.store(pt.y, Ordering::Relaxed);
                 PRESS_PENDING.store(true, Ordering::Relaxed);
@@ -65,6 +96,7 @@ pub fn install() -> bool {
 }
 
 pub fn uninstall() {
+    clear_taps();
     PRESS_PENDING.store(false, Ordering::Relaxed);
     unsafe {
         if !HOOK.is_null() {
@@ -112,5 +144,23 @@ pub fn poll_position() {
     if unsafe { GetCursorPos(&mut pt) } != 0 {
         CURSOR_X.store(pt.x, Ordering::Relaxed);
         CURSOR_Y.store(pt.y, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taps_are_bounded_ordered_and_consumed_only_once() {
+        for i in 0..20 {
+            record_tap(i * 200);
+        }
+        assert!(take_taps().eq((4..20).map(|i| i * 200)));
+        assert!(take_taps().next().is_none());
+        record_tap(4_000);
+        clear_taps();
+        record_tap(5_000);
+        assert!(take_taps().eq([5_000]));
     }
 }
