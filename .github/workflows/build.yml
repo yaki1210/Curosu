@@ -34,6 +34,7 @@ jobs:
           Copy-Item scripts\install.bat dist\
           Copy-Item scripts\install-uiaccess.ps1 dist\
           Copy-Item scripts\stop-running.ps1 dist\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md dist\
           Compress-Archive -Path dist\* -DestinationPath curosu-win-x64.zip -Force
 
       - name: Upload artifact

@@ -62,7 +62,7 @@ Curosu 基于 [OsuCursirWin](https://github.com/xyc-233/OsuCursirWin)，使用 R
 
 ## 下载与安装
 
-从 [Releases](https://github.com/yaki1210/CurOsu/releases/latest) 下载 `curosu-win-x64.zip` 并解压，双击 `install.bat`（弹出 UAC 时点"是"）。脚本会把 `curosu.exe` 安装到 `C:\Program Files\Curosu` 并用本机自签名证书签名，之后从该目录启动即可（可创建快捷方式）。
+从 [Releases](https://github.com/omoidesu/Curosu/releases/latest) 下载 `curosu-win-x64.zip` 并解压，双击 `install.bat`（弹出 UAC 时点"是"）。脚本会把 `curosu.exe` 安装到 `C:\Program Files\Curosu` 并用本机自签名证书签名，之后从该目录启动即可（可创建快捷方式）。
 
 > **为什么要运行安装脚本？** 程序清单请求了 `uiAccess="true"`，让光标能覆盖开始菜单、通知中心等系统窗口。Windows 要求这类程序必须**已签名**且位于**安全目录**（如 Program Files），否则启动会报错"从服务器返回了一个参照"（错误 8235）。安装脚本会在本机生成仅本机信任的自签名证书并完成签名，无需购买代码签名证书；换电脑后需重新运行一次脚本。
 
