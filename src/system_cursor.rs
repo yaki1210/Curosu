@@ -2,16 +2,17 @@
 //! 移植自 C# CursorReplacer.cs。
 
 use crate::log::log;
-use std::ffi::c_void;
 use std::sync::Mutex;
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits};
 use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CopyIcon, CreateCursor, DestroyCursor, LoadCursorW, LoadImageW, SetSystemCursor,
-    SystemParametersInfoW, IMAGE_CURSOR, LR_DEFAULTCOLOR, SPIF_SENDCHANGE, SPI_SETCURSORS,
+    CopyIcon, CreateCursor, DestroyCursor, GetIconInfo, LoadCursorW, LoadImageW, SetSystemCursor,
+    SystemParametersInfoW, HCURSOR, ICONINFO, IMAGE_CURSOR, LR_DEFAULTCOLOR, SPIF_SENDCHANGE,
+    SPI_SETCURSORS,
 };
 
 /// 标准光标 ID（与 C# OCR_* 常量一致）。
@@ -48,62 +49,141 @@ const CURSOR_IDS: [u32; 14] = [
 ];
 
 const UAC_FALLBACK_CURSOR_RESOURCE_ID: u16 = 2;
+const MASK_BYTES: usize = 32 * 32 / 8;
+const AND_MASK: [u8; MASK_BYTES] = [0xff; MASK_BYTES];
+const XOR_MASK: [u8; MASK_BYTES] = [0; MASK_BYTES];
 
-static STATE_LOCK: Mutex<()> = Mutex::new(());
-static mut BLANK_HANDLES: [*mut c_void; 14] = [std::ptr::null_mut(); 14];
-static mut INSTALLED: bool = false;
-static mut UAC_FALLBACK_INSTALLED: bool = false;
-
-fn lock_state() -> std::sync::MutexGuard<'static, ()> {
-    STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+enum CursorState {
+    Restored,
+    StaticFallback,
+    Hidden {
+        handles: [usize; CURSOR_IDS.len()],
+        recheck_all: bool,
+    },
 }
 
-/// 已替换的空白光标句柄是否包含指定 id。
-pub fn get_blank_handle(cursor_id: u32) -> *mut c_void {
-    let _guard = lock_state();
+static STATE: Mutex<CursorState> = Mutex::new(CursorState::Restored);
+
+fn lock_state() -> std::sync::MutexGuard<'static, CursorState> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn get_blank_handle(cursor_id: u32) -> HCURSOR {
+    let state = lock_state();
+    let CursorState::Hidden { handles, .. } = &*state else {
+        return std::ptr::null_mut();
+    };
+    CURSOR_IDS
+        .iter()
+        .position(|&id| id == cursor_id)
+        .map_or(std::ptr::null_mut(), |i| handles[i] as HCURSOR)
+}
+
+fn system_handle(id: u32) -> HCURSOR {
+    unsafe { LoadCursorW(std::ptr::null_mut(), id as *const u16) }
+}
+
+fn hide_cursor(id: u32) -> bool {
+    let blank = create_blank_cursor();
+    if blank.is_null() {
+        log(&format!("CreateCursor failed for id={id}"));
+        return false;
+    }
     unsafe {
-        for (i, id) in CURSOR_IDS.iter().enumerate() {
-            if *id == cursor_id {
-                return BLANK_HANDLES[i];
+        if SetSystemCursor(blank, id) == 0 {
+            log(&format!("SetSystemCursor failed for id={id}"));
+            DestroyCursor(blank);
+            return false;
+        }
+    }
+    true
+}
+
+/// 先替换默认箭头。若失败，保留用户方案，不继续隐藏其他光标。
+pub fn install() -> bool {
+    let mut state = lock_state();
+    if matches!(*state, CursorState::Hidden { .. }) {
+        return true;
+    }
+    let mut handles = [0; CURSOR_IDS.len()];
+    for (i, id) in CURSOR_IDS.into_iter().enumerate() {
+        if hide_cursor(id) {
+            // SetSystemCursor 成功后销毁传入的光标，须重新取得共享句柄。
+            handles[i] = system_handle(id) as usize;
+        } else if id == OCR_NORMAL {
+            return false;
+        }
+    }
+    *state = CursorState::Hidden {
+        handles,
+        recheck_all: false,
+    };
+    true
+}
+
+/// 电脑控制工具退出时可能原地重载光标方案，句柄和 CURSOR_SHOWING 都不变。
+/// 只检查标准光标。读取失败时保留现状，等下次检查再试。
+pub fn repair_hidden(active: HCURSOR) {
+    lock_state().repair_hidden(active, system_handle, hide_cursor);
+}
+
+impl CursorState {
+    fn repair_hidden(
+        &mut self,
+        active: HCURSOR,
+        load: impl Fn(u32) -> HCURSOR,
+        mut hide: impl FnMut(u32) -> bool,
+    ) {
+        let Self::Hidden {
+            handles,
+            recheck_all,
+        } = self
+        else {
+            return;
+        };
+        // 默认箭头排在首位。平时只读取它、当前光标和句柄发生变化的光标。
+        let mut scan_all = std::mem::take(recheck_all);
+        for (id, saved) in CURSOR_IDS.into_iter().zip(handles) {
+            let current = load(id);
+            if !scan_all && id != OCR_NORMAL && current != active && current as usize == *saved {
+                continue;
+            }
+            match is_blank_cursor(current) {
+                Some(true) => *saved = current as usize,
+                Some(false) => {
+                    // 系统会逐个重载光标。此轮修复后，下轮再核对整套方案，
+                    // 避免留下刚检查完就被外部重置的光标。
+                    scan_all = true;
+                    *recheck_all = true;
+                    *saved = if hide(id) { load(id) as usize } else { 0 };
+                }
+                None => {}
             }
         }
     }
-    std::ptr::null_mut()
 }
 
-/// 安装：将所有标准光标替换为空白光标。
-pub fn install() -> bool {
-    let _guard = lock_state();
+fn is_blank_cursor(cursor: HCURSOR) -> Option<bool> {
     unsafe {
-        if INSTALLED {
-            return true;
+        let mut icon: ICONINFO = std::mem::zeroed();
+        if cursor.is_null() || GetIconInfo(cursor, &mut icon) == 0 {
+            return None;
         }
-        let mut installed_any = false;
-        for (i, id) in CURSOR_IDS.iter().enumerate() {
-            let blank = create_blank_cursor();
-            if blank.is_null() {
-                log(&format!("CreateCursor failed for id={id}"));
-                continue;
-            }
-            if SetSystemCursor(blank, *id) == 0 {
-                log(&format!("SetSystemCursor failed for id={id}"));
-                DestroyCursor(blank);
-                continue;
-            }
-            log(&format!("Hidden system cursor id={id}"));
-            // SetSystemCursor 成功后会销毁 blank；重新取得共享系统句柄，
-            // 供 GetCursorInfo 的悬停判断使用，不能保存已销毁的 blank。
-            BLANK_HANDLES[i] = LoadCursorW(std::ptr::null_mut(), *id as *const u16);
-            if *id == OCR_NORMAL {
-                installed_any = true;
-            }
-        }
-        INSTALLED = installed_any;
-        log(&format!(
-            "system_cursor::install installed={INSTALLED} count={}",
-            BLANK_HANDLES.iter().filter(|h| !h.is_null()).count()
-        ));
-        INSTALLED
+        // CreateCursor 生成单色光标，掩码位图的上半为 AND，下半为 XOR。
+        let result = if !icon.hbmColor.is_null() {
+            DeleteObject(icon.hbmColor);
+            Some(false)
+        } else {
+            let mut bits = [0u8; MASK_BYTES * 2];
+            let len = GetBitmapBits(icon.hbmMask, bits.len() as i32, bits.as_mut_ptr().cast());
+            (len > 0).then(|| {
+                len as usize == bits.len()
+                    && bits[..MASK_BYTES] == AND_MASK
+                    && bits[MASK_BYTES..] == XOR_MASK
+            })
+        };
+        DeleteObject(icon.hbmMask);
+        result
     }
 }
 
@@ -112,7 +192,7 @@ pub fn install() -> bool {
 /// 原来的鼠标方案。资源按覆盖层当前的物理像素宽度加载，保证 UAC 时的
 /// 临时指针尺寸与设置中的光标大小一致。
 pub fn install_static_fallback(cursor_width_px: f64) -> bool {
-    let _guard = lock_state();
+    let mut state = lock_state();
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let size = cursor_width_px.round().clamp(16.0, 64.0) as i32;
@@ -125,7 +205,9 @@ pub fn install_static_fallback(cursor_width_px: f64) -> bool {
             LR_DEFAULTCOLOR,
         );
         if source.is_null() {
-            log(&format!("LoadImageW failed for static fallback cursor size={size}"));
+            log(&format!(
+                "LoadImageW failed for static fallback cursor size={size}"
+            ));
             return false;
         }
 
@@ -152,49 +234,41 @@ pub fn install_static_fallback(cursor_width_px: f64) -> bool {
         log(&format!(
             "system_cursor::install_static_fallback installed={installed_normal} size={size}"
         ));
-        UAC_FALLBACK_INSTALLED = installed_normal;
+        if installed_normal {
+            *state = CursorState::StaticFallback;
+        }
         installed_normal
     }
 }
 
 /// 若当前替换了系统光标，则恢复用户原来的鼠标方案。
 pub fn restore() {
-    let _guard = lock_state();
-    unsafe {
-        if !INSTALLED && !UAC_FALLBACK_INSTALLED {
-            return;
-        }
-        restore_locked();
+    let mut state = lock_state();
+    if !matches!(*state, CursorState::Restored) {
+        restore_locked(&mut state);
     }
 }
 
 /// 无条件从注册表重载用户的鼠标方案。关机、Ctrl+C、panic、析构等路径使用，
 /// 不依赖安装标志（标志可能因竞态不准）。
 pub fn restore_force() {
-    let _guard = lock_state();
-    unsafe {
-        restore_locked();
-    }
+    restore_locked(&mut lock_state());
 }
 
-unsafe fn restore_locked() {
+fn restore_locked(state: &mut CursorState) {
     let restored =
-        SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), SPIF_SENDCHANGE);
+        unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), SPIF_SENDCHANGE) };
     log(&format!("Restore system cursors ok={restored}"));
     if restored == 0 {
         restore_default_cursors();
     }
-    for h in BLANK_HANDLES.iter_mut() {
-        *h = std::ptr::null_mut();
-    }
-    INSTALLED = false;
-    UAC_FALLBACK_INSTALLED = false;
+    *state = CursorState::Restored;
 }
 
 fn restore_default_cursors() {
     unsafe {
         for id in CURSOR_IDS.iter() {
-            let original = LoadCursorW(std::ptr::null_mut(), *id as *const u16);
+            let original = system_handle(*id);
             if original.is_null() {
                 continue;
             }
@@ -207,10 +281,7 @@ fn restore_default_cursors() {
     }
 }
 
-fn create_blank_cursor() -> *mut c_void {
-    // and_mask 全 1（所有像素透明），xor_mask 全 0
-    let and_mask = [0xFFu8; 128];
-    let xor_mask = [0u8; 128];
+fn create_blank_cursor() -> HCURSOR {
     unsafe {
         CreateCursor(
             std::ptr::null_mut(),
@@ -218,8 +289,8 @@ fn create_blank_cursor() -> *mut c_void {
             0,
             32,
             32,
-            and_mask.as_ptr() as *const c_void,
-            xor_mask.as_ptr() as *const c_void,
+            AND_MASK.as_ptr().cast(),
+            XOR_MASK.as_ptr().cast(),
         )
     }
 }
@@ -250,5 +321,121 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
 pub fn install_process_exit_handlers() {
     unsafe {
         SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 使用进程私有光标和模拟的替换操作，不改动测试机器上的系统光标。
+    struct TestCursor(HCURSOR);
+
+    impl TestCursor {
+        fn visible() -> Self {
+            let mut mask = AND_MASK;
+            mask[0] = 0;
+            let cursor = unsafe {
+                CreateCursor(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    32,
+                    32,
+                    mask.as_ptr().cast(),
+                    XOR_MASK.as_ptr().cast(),
+                )
+            };
+            assert!(!cursor.is_null());
+            Self(cursor)
+        }
+    }
+
+    impl Drop for TestCursor {
+        fn drop(&mut self) {
+            unsafe { DestroyCursor(self.0) };
+        }
+    }
+
+    fn hidden(load: impl Fn(u32) -> HCURSOR) -> CursorState {
+        CursorState::Hidden {
+            handles: CURSOR_IDS.map(|id| load(id) as usize),
+            recheck_all: false,
+        }
+    }
+
+    #[test]
+    fn detects_scheme_reload_even_when_handles_are_unchanged() {
+        let blank = TestCursor(create_blank_cursor());
+        let visible = TestCursor::visible();
+        assert_eq!(is_blank_cursor(blank.0), Some(true));
+        assert_eq!(is_blank_cursor(visible.0), Some(false));
+        let mut state = hidden(|_| visible.0);
+        let mut repaired = Vec::new();
+        state.repair_hidden(
+            std::ptr::null_mut(),
+            |_| visible.0,
+            |id| {
+                repaired.push(id);
+                true
+            },
+        );
+        assert_eq!(repaired, CURSOR_IDS);
+        state.repair_hidden(blank.0, |_| blank.0, |_| panic!("already blank"));
+    }
+
+    #[test]
+    fn rechecks_inactive_cursors_after_a_partial_reload() {
+        let blank = TestCursor(create_blank_cursor());
+        let text = TestCursor::visible();
+        let hand = TestCursor::visible();
+        let load = |id| match id {
+            OCR_IBEAM => text.0,
+            OCR_HAND => hand.0,
+            _ => blank.0,
+        };
+        let mut state = hidden(load);
+        let mut repaired = Vec::new();
+        // 本轮检查手形时，已跳过句柄未变的文本光标。下轮应补查它。
+        state.repair_hidden(hand.0, load, |id| {
+            repaired.push(id);
+            true
+        });
+        assert_eq!(repaired, [OCR_HAND]);
+        state.repair_hidden(
+            blank.0,
+            |id| if id == OCR_HAND { blank.0 } else { load(id) },
+            |id| {
+                repaired.push(id);
+                true
+            },
+        );
+        assert_eq!(repaired, [OCR_HAND, OCR_IBEAM]);
+    }
+
+    #[test]
+    fn retries_only_the_failed_cursor_after_it_stops_being_active() {
+        let blank = TestCursor(create_blank_cursor());
+        let hand = TestCursor::visible();
+        let load = |id| if id == OCR_HAND { hand.0 } else { blank.0 };
+        let mut state = hidden(load);
+        let mut attempts = Vec::new();
+        for active in [hand.0, blank.0] {
+            state.repair_hidden(active, load, |id| {
+                attempts.push(id);
+                false
+            });
+        }
+        assert_eq!(attempts, [OCR_HAND, OCR_HAND]);
+    }
+
+    #[test]
+    fn skips_unreadable_cursors_and_inactive_modes() {
+        let null = std::ptr::null_mut();
+        let mut state = hidden(|_| null);
+        state.repair_hidden(null, |_| null, |_| panic!("unknown cursor"));
+        for mut state in [CursorState::Restored, CursorState::StaticFallback] {
+            state.repair_hidden(null, |_| panic!("inactive"), |_| panic!("inactive"));
+        }
     }
 }
